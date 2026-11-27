@@ -1,0 +1,37 @@
+---
+title: "Hands-On Reinforcement Learning with TF-Agents"
+---
+
+# Welcome
+
+This book is a practical, code-first guide to reinforcement learning using Google's **TF-Agents** library. Each chapter builds intuition through analogies, then walks through working code using TF-Agents components — replay buffers, drivers, agents, networks, and metrics.
+
+## Who This Book Is For
+
+- **Beginners** who want to understand RL without drowning in math
+- **Practitioners** who want production-ready TF-Agents pipelines
+- **Engineers** building RL systems for real-world problems
+
+## How to Use This Book
+
+1. **Read the concepts** — each chapter starts with intuition and analogies
+2. **Run the code** — all examples use TF-Agents library components
+3. **Do the exercises** — each chapter ends with hands-on challenges
+
+## Book Structure
+
+| Part | Chapters | Focus |
+|------|----------|-------|
+| **Foundations** | 1–1 | TensorFlow basics, TF-Agents architecture |
+| **Bandits** | 2–4 | Multi-armed bandits, Thompson Sampling, contextual bandits |
+| **Core RL** | 5–8 | MDPs, DQN, Policy Gradient, Actor-Critic |
+| **Advanced** | 9–10 | PPO, Soft Actor-Critic |
+| **Production** | 11–12 | Custom environments, distributed training |
+
+## Prerequisites
+
+- Basic Python programming
+- Familiarity with NumPy
+- No prior RL experience needed
+
+Let's begin!

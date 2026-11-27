@@ -1,0 +1,20 @@
+.quarto/
+*.quarto_ipynb
+__pycache__/
+*.pyc
+.DS_Store
+logs/
+*.log
+.venv/
+venv/
+.jupyter/
+.ipynb_checkpoints/
+*_files/
+site_libs/
+# Intermediate render artifacts next to sources (final site is on gh-pages)
+/*.html
+!README.md
+_book/
+*.ckpt*
+checkpoint/
+tmp/

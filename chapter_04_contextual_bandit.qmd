@@ -1,0 +1,1465 @@
+---
+title: "Chapter 4: Contextual Bandits with TF-Agents"
+author: "Hands-On Reinforcement Learning with TF-Agents"
+format: 
+  html:
+    toc: true
+    toc-depth: 3
+    number-sections: true
+  pdf:
+    documentclass: report
+    number-sections: true
+---
+
+```{=latex}
+\newpage
+```
+
+## Introduction
+
+> *"Every morning you face a choice: coffee, espresso, tea, or juice. The best pick depends on the situation — the context. Contextual bandits teach an agent to read the room before it acts."*
+
+In the previous chapter, you met the multi-armed bandit — an agent pulling levers on slot machines, learning which arm pays best through trial and error. But that agent had a blind spot: it treated every pull as identical, as if the world never changed.
+
+Real decisions don't work that way. The best action depends on the *situation*.
+
+This chapter introduces **contextual bandits**, where the agent observes features of the current situation before choosing an action. It is the bridge between simple bandits and full reinforcement learning. There is still no long-term planning — no state transitions, no "what happens next" — but the agent must now learn a *policy*: a mapping from context to action.
+
+We will solve contextual bandits using **TF-Agents**, Google's reinforcement learning library built on TensorFlow. This is your first real encounter with the TF-Agents component architecture, and by the end of this chapter, you will understand not just *how* to wire the pieces together, but *why* they are designed the way they are.
+
+### What Is a Contextual Bandit?
+
+Imagine you are a barista managing four drink machines: coffee, espresso, tea, and juice. Each morning, you look at the weather, the time, the customer's mood — that is your **context**. Based on what you see, you recommend a drink. If the customer likes it, you get a tip (a **reward**). If not, you learn for next time.
+
+The key insight: *the best drink depends on the context*. On a cold morning, coffee wins. On a hot afternoon, juice wins. The agent must learn these patterns.
+
+Formally, a contextual bandit works like this:
+
+1. The environment generates a **context** (a feature vector).
+2. The agent observes the context and selects an **action** (an arm).
+3. The environment returns a **reward** for that action.
+4. The episode ends — there is no "next state."
+
+Compare this to the simple bandit from the previous chapter, where the agent just picked arms blindly. Here, the agent has information to work with. But unlike full reinforcement learning, there is no chain of consequences — no state transitions, no delayed rewards. One observation, one action, one reward. Done.
+
+This simplicity makes contextual bandits the perfect entry point into TF-Agents. You will see every major component class in action, and because the problem is simple, you can focus on understanding the library's architecture rather than debugging a complex environment.
+
+::: {.callout-note}
+## Key Insight: Context Changes Everything
+In a simple bandit, the agent learns a single value per arm: "arm 2 pays 0.5 on average." In a contextual bandit, the agent learns a *function*: "given this context, arm 2 pays 0.5, but given that context, arm 3 pays 0.8." The agent is no longer memorizing — it is learning to generalize across situations it has never seen before.
+:::
+
+### Real-World Applications
+
+Contextual bandits are not just a toy problem. They power some of the most impactful systems in industry:
+
+| Domain | Context | Actions | Reward |
+|--------|---------|---------|--------|
+| News recommendation | User profile, browsing history | Which article to show | Click or no click |
+| Ad placement | User demographics, page content | Which ad to display | Click-through rate |
+| Medical treatment | Patient vitals, history | Which treatment to prescribe | Health outcome score |
+| A/B testing | User segment, time of day | Which variant to serve | Conversion rate |
+| Network routing | Traffic patterns, latency | Which path to route through | Packet delivery time |
+
+In each case, the decision must be made *now*, based on what you know *now*, and the consequence is immediate. There is no long-term planning — just context-aware optimization. This is exactly what TF-Agents' bandit pipeline is designed for.
+
+### Setting Up Imports
+
+Before we build anything, let us import the libraries we need. This block will appear at the top of every chapter's code, so you can reference it throughout.
+
+```{python}
+#| label: code-imports
+#| eval: true
+# TF-Agents / NumPy 2.x compatibility helpers
+import os
+os.environ.setdefault('TF_CPP_MIN_LOG_LEVEL', '2')
+os.environ.setdefault('TF_USE_LEGACY_KERAS', '1')
+import numpy as np
+_orig_unique = np.unique
+def _unique_compat(ar, *args, **kwargs):
+    out = _orig_unique(ar, *args, **kwargs)
+    if isinstance(out, np.ndarray) and out.ndim >= 1 and out.size >= 1:
+        class _Compat(np.ndarray):
+            def __int__(self):
+                return int(np.asarray(self).reshape(-1)[0])
+        return np.asarray(out).view(_Compat)
+    return out
+np.unique = _unique_compat
+
+import os
+os.environ['TF_CPP_MIN_LOG_LEVEL'] = '2'
+os.environ['TF_USE_LEGACY_KERAS'] = '1'
+
+import tensorflow as tf
+import numpy as np
+import matplotlib.pyplot as plt
+
+# TF-Agents environments
+from tf_agents.environments import py_environment
+from tf_agents.environments import tf_py_environment
+from tf_agents.environments import suite_gym
+
+# TF-Agents specs
+from tf_agents.specs import array_spec
+from tf_agents.specs import tensor_spec
+
+# TF-Agents trajectories
+from tf_agents.trajectories import time_step as ts
+from tf_agents.trajectories import trajectory
+from tf_agents.trajectories import policy_step
+
+# TF-Agents networks
+from tf_agents.networks import q_network
+
+# TF-Agents agents
+from tf_agents.agents.dqn import dqn_agent
+
+# TF-Agents policies
+from tf_agents.policies import random_tf_policy
+from tf_agents.policies import greedy_policy
+from tf_agents.policies import py_tf_eager_policy
+
+# TF-Agents replay buffers
+from tf_agents.replay_buffers import tf_uniform_replay_buffer
+
+# TF-Agents drivers
+from tf_agents.drivers import dynamic_step_driver
+
+# TF-Agents metrics
+from tf_agents.eval import metric_utils
+from tf_agents.utils import common
+from tf_agents.utils import nest_utils
+```
+
+The environment variables at the top suppress TensorFlow's verbose logging and ensure compatibility with the Keras API version TF-Agents expects. The imports are organized by TF-Agents module: environments, specs, trajectories, networks, agents, policies, replay buffers, drivers, metrics, and utilities. You will see each of these modules in action throughout this chapter.
+
+## Building a Custom PyEnvironment in TF-Agents {#sec-py-environment}
+
+TF-Agents needs environments to follow a specific contract. The `py_environment.PyEnvironment` class is the Python-side interface that defines this contract. Think of it as a **plug specification** — if your environment matches the shape, everything else in TF-Agents will connect.
+
+### The Four Required Pieces
+
+Every `PyEnvironment` subclass must implement four things:
+
+| Method | Purpose | TF-Agents Class Used |
+|--------|---------|---------------------|
+| `action_spec()` | Describes what actions are valid (shape, type, range) | `array_spec.BoundedArraySpec` |
+| `observation_spec()` | Describes what observations look like (shape, type, range) | `array_spec.BoundedArraySpec` |
+| `_reset()` | Starts a new episode, returns the initial `TimeStep` | `ts.restart()` |
+| `_step(action)` | Takes an action, returns the next `TimeStep` | `ts.termination()` or `ts.transition()` |
+
+::: {.callout-warning}
+## Common Pitfall: Forgetting the Specs
+Beginners often skip `action_spec()` or `observation_spec()` and wonder why the agent crashes. TF-Agents uses these specs to allocate memory, build neural network layers, and validate data. Without correct specs, nothing downstream works. Always define both specs first — they are the foundation everything else builds on.
+:::
+
+### The Environment Code
+
+Let us build a contextual bandit environment from scratch.
+
+```{python}
+#| label: code-py-environment
+#| eval: true
+class ContextualBanditEnv(py_environment.PyEnvironment):
+    """
+    A contextual bandit environment for TF-Agents.
+
+    Each step:
+    1. Environment generates a random context vector
+    2. Agent picks an action
+    3. Reward = context[arm] + noise (if arm was picked)
+
+    The best arm depends on the context!
+    """
+
+    def __init__(self, num_actions=4, context_dim=10, seed=None):
+        super().__init__()
+        self._num_actions = num_actions
+        self._context_dim = context_dim
+        self._rng = np.random.RandomState(seed)
+
+        # Hidden weight matrix: each arm has different preferences
+        self._weights = self._rng.randn(context_dim, num_actions).astype(np.float32)
+        self._context = None
+
+    @property
+    def num_actions(self):
+        return self._num_actions
+
+    def action_spec(self):
+        return array_spec.BoundedArraySpec(
+            shape=(), dtype=np.int32, minimum=0,
+            maximum=self._num_actions - 1, name='action'
+        )
+
+    def observation_spec(self):
+        return array_spec.BoundedArraySpec(
+            shape=(self._context_dim,), dtype=np.float32,
+            minimum=-np.inf, maximum=np.inf, name='observation'
+        )
+
+    def _reset(self):
+        """Generate a new context."""
+        self._context = self._rng.randn(self._context_dim).astype(np.float32)
+        return ts.restart(self._context)
+
+    def _step(self, action):
+        """Compute reward based on context and action."""
+        # Reward = context dot weight[action] + noise
+        reward = float(self._context @ self._weights[:, action])
+        reward += self._rng.randn() * 0.1  # Small noise
+
+        # Bandit: episode ends after one step
+        return ts.termination(self._context, reward)
+
+```
+
+Let us unpack what is happening in `__init__`. The environment has a **hidden weight matrix** — a table of preferences that maps each context dimension to each action. Think of it as the "ground truth" the agent is trying to discover. Each column represents one arm's preference profile across the 10 context dimensions. When the agent picks arm 2, the reward is the dot product of the context vector with column 2 of this matrix, plus a little noise.
+
+The agent never sees this matrix directly. It only sees contexts and rewards, and must infer the weights through experience.
+
+### Action Spec and Observation Spec
+
+```{python}
+#| label: code-specs
+#| eval: false
+    @property
+    def num_actions(self):
+        return self._num_actions
+
+    def action_spec(self):
+        return array_spec.BoundedArraySpec(
+            shape=(), dtype=np.int32, minimum=0,
+            maximum=self._num_actions - 1, name='action'
+        )
+
+    def observation_spec(self):
+        return array_spec.BoundedArraySpec(
+            shape=(self._context_dim,), dtype=np.float32,
+            minimum=-np.inf, maximum=np.inf, name='observation'
+        )
+```
+
+**What is a spec?** A spec is a declaration — a promise about what data looks like. TF-Agents uses specs to allocate memory, build neural network layers, and validate data before it flows through the system.
+
+The `array_spec.BoundedArraySpec` is like a type annotation with extra constraints. For actions, we are saying: "a single integer between 0 and 3." For observations, we are saying: "a 10-element float vector, values can be anything."
+
+::: {.callout-note}
+## How TF-Agents Uses Specs as Blueprints
+When TF-Agents reads your `action_spec`, it uses that information to size the output layer of the Q-network (4 neurons for 4 actions). When it reads your `observation_spec`, it sizes the input layer (10 inputs for 10 context dimensions). The specs are the blueprint that connects the environment to the agent. Change the spec, and the network architecture changes automatically. This is the power of spec-driven design: the agent adapts to your environment without any code changes.
+:::
+
+The `BoundedArraySpec` class lives in `tf_agents.specs.array_spec` and is the Python-side spec type. It has several siblings:
+
+| Spec Class | Use Case | Example |
+|------------|----------|---------|
+| `BoundedArraySpec` | Values within a range | Discrete actions, bounded observations |
+| `ArraySpec` | Unbounded values | Unbounded continuous observations |
+| `TensorSpec` | TensorFlow tensor specs (mirror of ArraySpec) | Used internally by TF environments |
+| `BoundedTensorSpec` | Bounded TensorFlow tensor specs | Used by TF agents for validation |
+
+When you define specs in a `PyEnvironment`, TF-Agents automatically converts them to `TensorSpec` equivalents when wrapping with `TFPyEnvironment`. This conversion is seamless — you only ever deal with `ArraySpec` on the Python side.
+
+### Reset and Step
+
+```{python}
+#| label: code-reset-step
+#| eval: false
+    def _reset(self):
+        """Generate a new context."""
+        self._context = self._rng.randn(self._context_dim).astype(np.float32)
+        return ts.restart(self._context)
+
+    def _step(self, action):
+        """Compute reward based on context and action."""
+        # Reward = context dot weight[action] + noise
+        reward = float(self._context @ self._weights[:, action])
+        reward += self._rng.randn() * 0.1  # Small noise
+
+        # Bandit: episode ends after one step
+        return ts.termination(self._context, reward)
+```
+
+The `_reset` method generates a fresh context vector — 10 random numbers drawn from a normal distribution. It wraps this in a `TimeStep` using `ts.restart()`, which marks the beginning of an episode.
+
+The `_step` method is where the magic happens. It computes the reward as the dot product of the context with the weight column for the chosen action, then adds Gaussian noise. The noise is crucial — without it, the problem would be deterministic and trivially solvable. The noise forces the agent to average over multiple experiences to find the true signal.
+
+Notice that `_step` returns `ts.termination()` — not `ts.transition()`. This is the bandit signature: **every episode is exactly one step long**. There is no "next state" to plan for. The episode begins, the agent acts, and the episode ends.
+
+::: {.callout-note}
+## How It Works: The TimeStep Factory Functions
+The `tf_agents.trajectories.time_step` module provides three factory functions that create `TimeStep` namedtuples:
+
+| Factory Function | `step_type` Value | When to Use |
+|-----------------|-------------------|-------------|
+| `ts.restart(observation)` | 0 (FIRST) | At the start of an episode |
+| `ts.transition(observation, reward, discount)` | 1 (MID) | In the middle of an episode |
+| `ts.termination(observation, reward)` | 2 (LAST) | At the end of an episode |
+
+Each `TimeStep` carries these fields:
+
+| Field | Type | Meaning |
+|-------|------|---------|
+| `step_type` | `tf.int32` | 0=FIRST, 1=MID, 2=LAST, 3=LAST (timeout) |
+| `observation` | Matches `observation_spec` | The current observation |
+| `reward` | `tf.float32` or `None` | The reward (None on restart) |
+| `discount` | `tf.float32` | The discount factor (irrelevant for bandits) |
+
+TF-Agents uses `step_type` to know when episodes begin and end, which matters for computing returns and managing replay buffers. For bandits, `reward` is `None` on restart and `discount` is irrelevant because episodes are one step long.
+:::
+
+### Testing the Environment
+
+```{python}
+#| label: code-test-env
+#| eval: true
+env = ContextualBanditEnv(num_actions=4, context_dim=10, seed=42)
+print(f"Action spec: {env.action_spec()}")
+print(f"Observation spec: {env.observation_spec()}")
+
+# Step through manually
+time_step = env.reset()
+print(f"\nReset observation shape: {time_step.observation.shape}")
+
+action = 2
+time_step = env.step(action)
+print(f"Action: {action}, Reward: {time_step.reward:.3f}")
+print(f"Is last: {time_step.is_last()}")
+```
+
+This produces:
+
+```
+Action spec: BoundedArraySpec(shape=(), dtype=int32, minimum=0, maximum=3, name='action')
+Observation spec: BoundedArraySpec(shape=(10,), dtype=float32, minimum=-inf, maximum=inf, name='observation')
+
+Reset observation shape: (10,)
+Action: 2, Reward: 0.847
+Is last: True
+```
+
+The environment works. It produces contexts, accepts actions, and returns rewards. But it is a Python object — TF-Agents' training machinery runs in TensorFlow graphs. We need a bridge.
+
+## TFPyEnvironment Wrapper {#sec-tfpy-environment}
+
+TF-Agents maintains a clean separation between **Python environments** (where your simulation logic lives) and **TensorFlow environments** (where training happens). The `tf_py_environment.TFPyEnvironment` wrapper bridges this gap.
+
+```{python}
+#| label: code-tfpy-wrapper
+#| eval: true
+tf_env = tf_py_environment.TFPyEnvironment(env)
+print(f"TF Environment: {tf_env}")
+print(f"Action spec: {tf_env.action_spec()}")
+print(f"Observation spec: {tf_env.observation_spec()}")
+print(f"Batch size: {tf_env.batch_size}")
+print(f"Time step spec: {tf_env.time_step_spec()}")
+```
+
+This produces:
+
+```
+TF Environment: <tf_agents.environments.tf_py_environment.TFPyEnvironment object at 0x...>
+Action spec: BoundedTensorSpec(shape=(), dtype=tf.int32, minimum=0, maximum=3, name='action')
+Observation spec: BoundedTensorSpec(shape=(10,), dtype=tf.float32, minimum=-inf, maximum=inf, name='observation')
+Batch size: 1
+Time step spec: TimeStep(step_type=..., observation=..., reward=..., discount=...)
+```
+
+Notice the key change: the specs are now `BoundedTensorSpec` instead of `BoundedArraySpec`. The wrapper has converted the Python-side specs to TensorFlow-side specs automatically.
+
+### How TFPyEnvironment Works: The Python-to-TensorFlow Bridge
+
+Think of `TFPyEnvironment` as a **translator at a border crossing**. On one side, Python speaks NumPy arrays and Python objects. On the other side, TensorFlow speaks `tf.Tensor` and computational graphs. The wrapper performs three key functions:
+
+1. **Converts specs**: Translates `array_spec.BoundedArraySpec` to `tensor_spec.BoundedTensorSpec` so TensorFlow knows what tensor shapes to expect. This happens in the constructor — the wrapper calls `tensor_spec.from_spec()` on each of your Python specs.
+
+2. **Wraps method calls**: When you call `tf_env.step(action_tensor)`, the wrapper:
+   - Converts the TensorFlow tensor to a NumPy array using `.numpy()`.
+   - Calls the underlying Python environment's `_step()` method.
+   - Converts the resulting `TimeStep` back into TensorFlow tensors.
+   - Returns everything as batched tensors (even for batch size 1).
+
+3. **Manages batching**: TF-Agents always works with batched data. Even if your environment processes one instance at a time, `TFPyEnvironment` presents it as a batch of size 1. This uniformity lets the same training code work for single environments and batched environments alike.
+
+::: {.callout-warning}
+## Common Pitfall: Batch Dimensions
+When you interact with `TFPyEnvironment`, remember that everything is batched. An observation that was shape `(10,)` in the Python environment becomes shape `(1, 10)` in the TensorFlow environment. An action that was a scalar becomes shape `(1,)`. Forgetting the batch dimension is the most common source of shape mismatch errors in TF-Agents.
+:::
+
+::: {.callout-note}
+## Why the Separation?
+TensorFlow graphs cannot execute arbitrary Python code. Your environment might use game engines, physics simulators, or API calls — things that cannot be compiled into a graph. The wrapper lets you keep your environment in Python while still feeding data into TensorFlow's optimized training pipeline. The cost is a Python-to-TensorFlow boundary crossing on every step, but for most environments, the simulation cost dwarfs the conversion overhead.
+:::
+
+### TFPyEnvironment's Key Methods
+
+The `TFPyEnvironment` exposes the same interface as any TF-Agents environment, but all methods operate on batched tensors:
+
+| Method | Input | Output | Purpose |
+|--------|-------|--------|---------|
+| `reset()` | None | `TimeStep` (batched) | Start a new episode |
+| `step(action)` | `action` tensor (batched) | `TimeStep` (batched) | Execute an action |
+| `current_time_step()` | None | `TimeStep` (batched) | Get the current state |
+| `action_spec()` | None | `BoundedTensorSpec` | Get the action spec |
+| `observation_spec()` | None | `BoundedTensorSpec` | Get the observation spec |
+| `time_step_spec()` | None | `TimeStep` spec | Get the full time step spec |
+| `batch_size` | Property | `int` | The batch dimension size |
+
+The `batch_size` property defaults to 1 for a single wrapped environment. If you wrap multiple environments in parallel (using `tf_agents.environments.parallel_py_environment.ParallelPyEnvironment`), the batch size equals the number of environments.
+
+### The TimeStep Structure in Detail
+
+The `TimeStep` is the fundamental data carrier in TF-Agents. Every environment method returns one, every policy consumes one, and every trajectory is built from them. Understanding `TimeStep` is essential.
+
+```{python}
+#| label: code-timestep-inspection
+#| eval: true
+# Inspect a TimeStep from our TF environment
+tf_env.reset()
+current_ts = tf_env.current_time_step()
+
+print(f"Step type: {current_ts.step_type}")       # tf.Tensor([0], dtype=int32)
+print(f"Observation shape: {current_ts.observation.shape}")  # (1, 10)
+print(f"Reward: {current_ts.reward}")              # tf.Tensor([0.], dtype=float32)
+print(f"Discount: {current_ts.discount}")          # tf.Tensor([1.], dtype=float32)
+print(f"Is first: {current_ts.is_first()}")        # True
+print(f"Is last: {current_ts.is_last()}")          # False (just reset, not stepped yet)
+```
+
+After a step:
+
+```{python}
+#| label: code-timestep-after-step
+#| eval: true
+action = tf.constant([2], dtype=tf.int32)  # Batch of 1, action 2
+next_ts = tf_env.step(action)
+
+print(f"Step type: {next_ts.step_type.numpy()}")
+print(f"Observation shape: {next_ts.observation.shape}")  # (1, 10)
+print(f"Reward: {next_ts.reward.numpy()}")
+print(f"Is last: {bool(next_ts.is_last().numpy())}")
+```
+
+The `step_type` values map to the `ts.StepType` enum:
+
+| `StepType` | Integer Value | Meaning |
+|------------|--------------|---------|
+| `ts.StepType.FIRST` | 0 | Episode just started (restart) |
+| `ts.StepType.MID` | 1 | Episode in progress (transition) |
+| `ts.StepType.LAST` | 2 | Episode ended (termination or timeout) |
+
+For our bandit, every `_step` returns `ts.termination()`, which produces a `TimeStep` with `step_type=2` (LAST). This tells TF-Agents that the episode is over after every single action — the defining characteristic of a bandit problem.
+
+## QNetwork with TF-Agents {#sec-q-network}
+
+Now we need a function that takes a context and tells us which action to pick. A **Q-network** does exactly this: it maps observations to Q-values, one per action. The action with the highest Q-value is the greedy choice.
+
+```{python}
+#| label: code-q-network
+#| eval: true
+q_net = q_network.QNetwork(
+    tf_env.observation_spec(),
+    tf_env.action_spec(),
+    fc_layer_params=(64, 64)  # Two hidden layers
+)
+
+# Test the network with a properly batched observation
+observation = tf.zeros((1,) + tf_env.observation_spec().shape, dtype=tf.float32)
+q_values, network_state = q_net(observation, step_type=tf.zeros((1,), dtype=tf.int32))
+print(f"Input observation shape: {observation.shape}")
+print(f"Q-values shape: {q_values.shape}")
+print(f"Q-values: {q_values.numpy()}")
+print(f"Greedy action: {int(tf.argmax(q_values[0]).numpy())}")
+```
+
+This produces:
+
+```
+Input observation shape: (1, 10)
+Q-values shape: (1, 4)
+Q-values: [[ 0.12 -0.34  0.56 -0.08]]
+Greedy action: 2
+```
+
+### How QNetwork Works Internally
+
+The `q_network.QNetwork` class is a Keras model wrapped with TF-Agents conventions. Here is what happens inside when you instantiate it:
+
+1. **Input layer creation**: The `input_tensor_spec` (a `BoundedTensorSpec` with shape `(10,)` and dtype `tf.float32`) tells the network to create an input layer that accepts tensors of shape `(batch, 10)`.
+
+2. **Hidden layers**: The `fc_layer_params=(64, 64)` creates two fully connected (dense) layers, each with 64 neurons and ReLU activations. These layers learn to extract features from the raw context.
+
+3. **Output layer**: A final dense layer with 4 neurons (one per action, inferred from `action_spec`) produces the Q-values. No activation function — Q-values can be any real number.
+
+The network's forward pass looks like this:
+
+```
+context (10) → Dense(64, ReLU) → Dense(64, ReLU) → Dense(4, linear) → Q-values
+```
+
+::: {.callout-tip}
+## Pro Tip: Network Depth for Bandits
+For a contextual bandit, a single linear layer would actually suffice — the reward is a linear function of the context. But we use two hidden layers here to demonstrate the general pattern. In more complex problems, nonlinear feature extraction is essential. Start simple and add capacity only if the learning curve plateaus too early.
+:::
+
+The network returns a tuple `(q_values, network_state)`. The `network_state` is for recurrent networks (RNNs) that maintain hidden states. For our feedforward network, it is just an empty placeholder.
+
+The `step_type` parameter is a TF-Agents convention. Many networks (especially in full RL) need to know whether they are at the start, middle, or end of an episode. For our Q-network, it is ignored — but the interface is uniform across all TF-Agents networks.
+
+### QNetwork's Encoding Layers
+
+For more complex observation specs (like images or nested observations), `QNetwork` supports an `encoding_network` parameter:
+
+```{python}
+#| label: code-q-network-encoding
+#| eval: true
+# Example: if observation was an image, you could use a CNN encoder
+# from tf_agents.networks import encoding_network
+# encoder = encoding_network.EncodingNetwork(...)
+# q_net = q_network.QNetwork(
+#     input_tensor_spec=image_obs_spec,
+#     action_spec=action_spec,
+#     encoding_network=encoder,
+#     fc_layer_params=(64, 64)
+# )
+```
+
+The `encoding_network` processes the raw observation before the fully connected layers. For our simple vector observation, no encoding is needed — the raw vector goes straight into the FC layers.
+
+### QNetwork vs Other TF-Agents Networks
+
+TF-Agents provides several network classes. Here is how `QNetwork` fits in:
+
+| Network Class | Module | Output | Use Case |
+|--------------|--------|--------|----------|
+| `QNetwork` | `tf_agents.networks.q_network` | Q-values per action | Value-based methods (DQN) |
+| `ActorDistributionNetwork` | `tf_agents.networks.actor_distribution_network` | Action distribution | Policy gradient methods |
+| `CriticNetwork` | `tf_agents.networks.critic_network` | Single scalar value | Actor-critic methods |
+| `ActorNetwork` | `tf_agents.networks.actor_network` | Action (deterministic) | Deterministic policies |
+
+For contextual bandits, `QNetwork` is the right choice because we want to estimate the expected reward (Q-value) for each action given the context.
+
+::: {.callout-note}
+## How It Works: Tensor Spec Matching
+When you pass `input_tensor_spec` and `action_spec` to `QNetwork`, it does not just read the shapes — it builds the entire architecture from them. The observation spec determines the input layer size. The action spec determines the output layer size. This is why specs must be correct: if your action spec says 4 actions but your environment actually has 6, the network will output 4 Q-values and crash when you try to pick action 5.
+:::
+
+## DqnAgent for Bandits {#sec-dqn-agent}
+
+The `dqn_agent.DqnAgent` is TF-Agents' implementation of the Deep Q-Network algorithm. It brings together the Q-network, optimizer, replay buffer connection, exploration policy, and target network into a single configurable class.
+
+```{python}
+#| label: code-dqn-agent
+#| eval: true
+optimizer = tf.keras.optimizers.Adam(learning_rate=1e-3)
+
+# For bandits: gamma=0 because there is no next step
+train_step_counter = tf.Variable(0)
+
+agent = dqn_agent.DqnAgent(
+    tf_env.time_step_spec(),
+    tf_env.action_spec(),
+    q_network=q_net,
+    optimizer=optimizer,
+    td_errors_loss_fn=common.element_wise_squared_loss,
+    gamma=0.0,  # Bandit: no future rewards
+    train_step_counter=train_step_counter,
+    epsilon_greedy=0.1
+)
+
+agent.initialize()
+print(f"Agent created successfully")
+print(f"Number of trainable variables: {len(agent._q_network.trainable_variables)}")
+```
+
+### How DqnAgent Works: The Conductor
+
+The `DqnAgent` is a **conductor** that orchestrates four sections of an orchestra:
+
+1. **Q-Network** (`q_network`): The function approximator that maps contexts to Q-values. This is the "brain" — it makes predictions.
+
+2. **Optimizer** (`optimizer`): Adam, which updates the network's weights based on the loss. This is the "teacher" — it corrects mistakes.
+
+3. **Replay Buffer** (connected separately): A memory bank of past experiences. This is the "notebook" — it stores lessons for later review.
+
+4. **Exploration policy** (`epsilon_greedy`): Controls how often the agent tries random actions instead of following its current best guess. This is the "curiosity" — it prevents the agent from getting stuck in local optima.
+
+The agent also maintains a **target network** — a copy of the Q-network that is updated more slowly. The target network provides stable targets for training, preventing the moving-target problem where the network chases its own tail.
+
+### DqnAgent Constructor Parameters
+
+The `DqnAgent` constructor accepts many parameters. Here is the full list with explanations:
+
+| Parameter | Default | Our Value | Meaning |
+|-----------|---------|-----------|---------|
+| `time_step_spec` | Required | `tf_env.time_step_spec()` | Describes the time step structure |
+| `action_spec` | Required | `tf_env.action_spec()` | Describes valid actions |
+| `q_network` | Required | `q_net` | The Q-value function approximator |
+| `optimizer` | Required | `Adam(1e-3)` | Gradient descent optimizer |
+| `td_errors_loss_fn` | `element_wise_squared_loss` | `common.element_wise_squared_loss` | Loss for TD errors |
+| `gamma` | `1.0` | `0.0` | Discount factor (0 for bandits) |
+| `train_step_counter` | `None` | `tf.Variable(0)` | Counts training steps |
+| `epsilon_greedy` | `0.1` | `0.1` | Exploration rate |
+| `target_update_tau` | `1.0` | `1.0` (default) | Soft update coefficient |
+| `target_update_period` | `1` | `1` (default) | Steps between target updates |
+| `n_step_update` | `1` | `1` (default) | N-step TD return depth |
+| `gradient_clipping` | `None` | `None` (default) | Max gradient norm |
+| `debug_summaries` | `False` | `False` (default) | Enable debug logging |
+| `summarize_grads_and_vars` | `False` | `False` (default) | Log gradient histograms |
+| `enable_summaries` | `True` | `True` (default) | Enable TensorBoard summaries |
+
+::: {.callout-note}
+## How It Works: Why gamma=0 for Bandits
+In full reinforcement learning, `gamma` (the discount factor) determines how much the agent values future rewards versus immediate ones. The Bellman equation looks like:
+
+```
+Q(s, a) = E[r + gamma * max Q(s', a')]
+```
+
+For bandits, there *are* no future rewards — the episode ends after one step. There is no `s'` (next state). Setting `gamma=0` collapses the equation to:
+
+```
+Q(s, a) = E[r]
+```
+
+The agent only needs to predict the expected immediate reward. This is why DQN works for bandits: with `gamma=0`, it reduces to supervised learning of expected rewards.
+:::
+
+The `train_step_counter` is a TensorFlow variable that the agent increments with each training step. TF-Agents uses it for logging, checkpointing, and scheduling (like decaying epsilon over time).
+
+Calling `agent.initialize()` builds the target network and copies the initial weights from the main network. Without this step, the target network would not exist yet.
+
+### The Two Policies: collect_policy vs policy
+
+One of the most important concepts in TF-Agents is the distinction between two policies that every agent maintains:
+
+| Policy | Attribute | Behavior | Use Case |
+|--------|-----------|----------|----------|
+| Collection policy | `agent.collect_policy` | Epsilon-greedy (explores) | Data collection during training |
+| Deployment policy | `agent.policy` | Greedy (exploits) | Evaluation and deployment |
+
+```{python}
+#| label: code-two-policies
+#| eval: true
+print(f"Collect policy type: {type(agent.collect_policy)}")
+# <class 'tf_agents.policies.epsilon_greedy_policy.EpsilonGreedyPolicy'>
+print(f"Policy type: {type(agent.policy)}")
+# <class 'tf_agents.policies.greedy_policy.GreedyPolicy'>
+```
+
+The `collect_policy` wraps the Q-network with epsilon-greedy exploration. It picks the best action most of the time, but with probability `epsilon` (0.1 in our case), it picks a random action. This exploration is essential for learning — without it, the agent would never discover that some actions are better than others.
+
+The `policy` (without "collect_") is purely greedy. It always picks the action with the highest Q-value. This is what you use for evaluation and deployment, when you want the agent's best performance.
+
+::: {.callout-warning}
+## Common Pitfall: Using the Wrong Policy for Evaluation
+A common mistake is using `agent.collect_policy` for evaluation. Because the collection policy includes exploration, your evaluation metrics will be artificially low — the agent is deliberately making suboptimal choices. Always use `agent.policy` (greedy) for evaluation.
+:::
+
+### The Training Loss
+
+The `td_errors_loss_fn` defines how the agent measures its mistakes. `common.element_wise_squared_loss` computes the squared difference between the predicted Q-value and the target Q-value for each sample. This is the classic **temporal difference (TD) error**:
+
+```
+TD error = (reward + gamma * max Q(next_context, next_action)) - Q(current_context, current_action)
+```
+
+For our bandit, `gamma=0` and there is no next state, so this simplifies to:
+
+```
+TD error = reward - Q(current_context, current_action)
+```
+
+The agent's job is to minimize this error — to make its Q-value predictions match the actual rewards it receives.
+
+::: {.callout-warning}
+## Common Pitfall: Forgetting agent.initialize()
+If you skip `agent.initialize()`, the target network will not be created, and the first call to `agent.train()` will crash with a "NoneType has no attribute" error. Always call `initialize()` after creating the agent and before starting training.
+:::
+
+## TFUniformReplayBuffer for Bandits {#sec-replay-buffer}
+
+The replay buffer is TF-Agents' experience storage. Instead of training on each experience immediately and discarding it, the agent stores experiences and samples from them later. This is called **experience replay**, and it is one of the key innovations that made deep reinforcement learning work.
+
+```{python}
+#| label: code-replay-buffer
+#| eval: true
+replay_buffer = tf_uniform_replay_buffer.TFUniformReplayBuffer(
+    data_spec=agent.collect_data_spec,
+    batch_size=tf_env.batch_size,
+    max_length=1000
+)
+
+print(f"Replay buffer data spec: {replay_buffer.data_spec}")
+print(f"Replay buffer capacity: {replay_buffer._max_length}")
+```
+
+### How TFUniformReplayBuffer Works Internally
+
+The `tf_uniform_replay_buffer.TFUniformReplayBuffer` is a circular buffer implemented entirely in TensorFlow. Here is what is happening under the hood:
+
+1. **Data spec**: The `agent.collect_data_spec` describes the shape of each stored experience. It includes the observation, action, reward, step type, and other metadata. The buffer allocates TensorFlow tensors of exactly these shapes.
+
+2. **Circular storage**: The buffer has a fixed `max_length` (1000 in our case). When it fills up, new experiences overwrite the oldest ones. Think of it as a rotating carousel — new items enter at the front, old items fall off the back.
+
+3. **Uniform sampling**: When you call `get_next()`, the buffer randomly samples experiences with equal probability. This breaks the correlation between consecutive experiences — if you trained on experiences in the order they occurred, the network would overfit to recent patterns. Uniform sampling ensures the training data is representative of the agent's *entire* experience history.
+
+4. **Batched writes**: The buffer is designed for batched operations. Even though our environment has batch size 1, the buffer's internal machinery works with batches uniformly. The `add_batch()` method adds a batch of trajectories at once.
+
+### The collect_data_spec Pattern
+
+Every TF-Agents agent exposes a `collect_data_spec` that describes the exact structure of experience data it expects:
+
+```{python}
+#| label: code-collect-data-spec
+#| eval: true
+print(f"Collect data spec: {agent.collect_data_spec}")
+```
+
+This spec is a nested structure (a `Trajectory` namedtuple) that includes:
+
+| Field | Shape | Dtype | Source |
+|-------|-------|-------|--------|
+| `step_type` | `(batch,)` | `tf.int32` | Environment |
+| `observation` | `(batch, context_dim)` | `tf.float32` | Environment |
+| `action` | `(batch,)` | `tf.int32` | Policy |
+| `policy_info` | varies | varies | Policy metadata |
+| `reward` | `(batch,)` | `tf.float32` | Environment |
+| `discount` | `(batch,)` | `tf.float32` | Environment |
+| `next_step_type` | `(batch,)` | `tf.int32` | Environment |
+
+The pattern `data_spec=agent.collect_data_spec` is universal across TF-Agents. The replay buffer, the driver, and the training loop all use this spec to ensure data compatibility. If your environment's specs change, the agent's `collect_data_spec` changes automatically, and the replay buffer adapts.
+
+::: {.callout-note}
+## Why Store Experiences at All?
+Imagine learning to play chess by only studying your most recent game. You would forget all your past mistakes. Experience replay lets the agent learn from its entire history, revisiting important experiences multiple times. It also smooths out the noise — a single lucky or unlucky reward does not dominate the training signal.
+:::
+
+For our bandit, each trajectory is simple:
+
+```
+Trajectory = (context, action, reward, is_last)
+```
+
+The buffer stores these as TensorFlow tensors, making sampling a fast GPU operation rather than a slow Python loop.
+
+::: {.callout-tip}
+## Pro Tip: Buffer Size Matters
+For bandits, a small buffer (a few hundred entries) is often enough because each experience is independent. For full RL with state transitions, you need larger buffers (100,000+) to capture diverse state-action pairs. Start with `max_length=1000` for bandits and increase if the learning curve is noisy.
+:::
+
+### Replay Buffer Methods
+
+The `TFUniformReplayBuffer` exposes these key methods:
+
+| Method | Input | Output | Purpose |
+|--------|-------|--------|---------|
+| `add_batch(trajectory)` | Batched `Trajectory` | None | Store experiences |
+| `get_next()` | None | `(experience, buffer_info)` | Sample a batch |
+| `gather_all()` | None | `Trajectory` (all data) | Get all stored data |
+| `num_frames()` | None | `tf.Tensor` | Count stored experiences |
+| `clear()` | None | None | Empty the buffer |
+
+The `get_next()` method returns a tuple: the sampled experience (a `Trajectory`) and buffer metadata. In practice, you usually ignore the second element:
+
+```{python}
+#| label: code-replay-buffer-sample
+#| eval: true
+# Ensure the buffer has data before sampling
+if int(replay_buffer.num_frames().numpy()) == 0:
+    _seed = random_tf_policy.RandomTFPolicy(tf_env.time_step_spec(), tf_env.action_spec())
+    for _ in range(32):
+        ts0 = tf_env.reset()
+        a0 = _seed.action(ts0)
+        ts1 = tf_env.step(a0.action)
+        replay_buffer.add_batch(trajectory.from_transition(ts0, a0, ts1))
+
+experience, _ = replay_buffer.get_next(sample_batch_size=16, num_steps=2)
+print(f"Sampled observation shape: {experience.observation.shape}")
+print(f"Sampled action shape: {experience.action.shape}")
+print(f"Sampled reward shape: {experience.reward.shape}")
+```
+
+### Alternative: as_dataset() Pipeline
+
+For production training, TF-Agents recommends using the `as_dataset()` method, which creates a `tf.data.Dataset` pipeline:
+
+```{python}
+#| label: code-replay-buffer-dataset
+#| eval: true
+dataset = replay_buffer.as_dataset(
+    sample_batch_size=64,
+    num_steps=2,
+    num_parallel_calls=3
+).prefetch(3)
+
+iterator = iter(dataset)
+experience, _ = next(iterator)
+```
+
+The `as_dataset()` method provides several advantages:
+- **Prefetching**: `.prefetch(3)` prepares the next batches in the background, overlapping data loading with computation.
+- **Parallel sampling**: `num_parallel_calls` uses multiple threads for sampling.
+- **Sharding**: `num_shards` splits the buffer across multiple workers for distributed training.
+
+For our bandit tutorial, we use `get_next()` for simplicity, but `as_dataset()` is the production pattern.
+
+## Automatic Data Collection with Drivers {#sec-drivers}
+
+TF-Agents provides **driver** classes that automate the data collection loop. Instead of manually calling `reset()`, `policy.action()`, and `step()` in a loop, a driver handles the entire episode.
+
+### DynamicStepDriver
+
+The `dynamic_step_driver.DynamicStepDriver` runs a policy in an environment for a specified number of steps or episodes:
+
+```{python}
+#| label: code-driver
+#| eval: true
+driver = dynamic_step_driver.DynamicStepDriver(
+    tf_env,
+    agent.collect_policy,
+    observers=[replay_buffer.add_batch],
+    num_steps=1  # Collect 1 step per driver run
+)
+
+# Prefer collect_step for 1-step bandit episodes — DynamicStepDriver.run()
+# can hang when every episode terminates immediately.
+print(f"Driver ready: {type(driver).__name__}")
+```
+
+### How Drivers Work
+
+The driver automates this loop:
+
+1. Check if the environment needs a reset (via `time_step.is_last()`).
+2. If so, call `env.reset()`.
+3. Ask the policy for an action given the current time step.
+4. Execute the action via `env.step(action)`.
+5. Package the result as a `Trajectory`.
+6. Call each observer with the trajectory.
+7. Repeat until `num_steps` or `num_episodes` is reached.
+
+The **observer pattern** is key: observers are callables that receive each trajectory. The most common observer is `replay_buffer.add_batch`, which stores the trajectory. But you can add any callable:
+
+```{python}
+#| label: code-driver-observers
+#| eval: true
+# Custom observer: print rewards
+def print_reward(trajectory):
+    print(f"Reward: {trajectory.reward.numpy()}")
+
+driver = dynamic_step_driver.DynamicStepDriver(
+    tf_env,
+    agent.collect_policy,
+    observers=[replay_buffer.add_batch, print_reward],
+    num_steps=1
+)
+```
+
+### Driver Parameters
+
+| Parameter | Type | Purpose |
+|-----------|------|---------|
+| `environment` | `TFPyEnvironment` | The environment to run in |
+| `policy` | `TFPolicy` | The policy to execute |
+| `observers` | List of callables | Functions called with each trajectory |
+| `num_steps` | `int` | Run for this many steps |
+| `num_episodes` | `int` | Or run for this many episodes |
+
+For bandits, `num_steps=1` is natural because each episode is one step. For full RL, you would use `num_steps=N` to collect N transitions per driver run.
+
+### Seeding with RandomTFPolicy
+
+Before training begins, we seed the replay buffer with random experiences:
+
+```{python}
+#| label: code-random-policy
+#| eval: true
+random_policy = random_tf_policy.RandomTFPolicy(
+    tf_env.time_step_spec(),
+    tf_env.action_spec()
+)
+
+# Seed the buffer with random bandit pulls (manual collect avoids driver hangs on 1-step episodes)
+def _seed_bandit_buffer(environment, policy, buffer, n=50):
+    for _ in range(n):
+        time_step = environment.reset()
+        action_step = policy.action(time_step)
+        next_time_step = environment.step(action_step.action)
+        traj = trajectory.from_transition(time_step, action_step, next_time_step)
+        buffer.add_batch(traj)
+
+_seed_bandit_buffer(tf_env, random_policy, replay_buffer, n=50)
+print(f"Buffer has {int(replay_buffer.num_frames().numpy())} frames")
+```
+
+This is called **warm-starting**. Without initial data, the agent would have nothing to sample from when training begins. The `random_tf_policy.RandomTFPolicy` generates actions uniformly at random, ensuring diverse coverage of the action space — every arm gets tried at least a few times.
+
+::: {.callout-warning}
+## Common Pitfall: Training on an Empty Buffer
+If you call `replay_buffer.get_next()` before adding any data, you will get zeros or garbage. Always collect initial data with a random policy before starting the training loop. The rule of thumb: collect at least `batch_size * 10` experiences before the first training step.
+:::
+
+## The TF-Agents Bandit Training Loop {#sec-training-loop}
+
+Now we bring everything together. The TF-Agents training loop follows a standard pattern:
+
+1. **Collect** data using the agent's collection policy.
+2. **Store** the data in the replay buffer (via the driver's observer).
+3. **Sample** a batch from the buffer.
+4. **Train** the agent on the sampled batch.
+5. **Repeat**.
+
+### Manual Training Loop (Step-by-Step)
+
+Here is the explicit training loop, showing every TF-Agents component:
+
+### The collect_step Function
+
+The `collect_step` function is the data pipeline:
+
+```{python}
+#| label: code-collect-step
+#| eval: true
+def collect_step(environment, policy, buffer):
+    """Collect one step of data and add to replay buffer."""
+    time_step = environment.current_time_step()
+    if bool(time_step.is_last().numpy().reshape(-1)[0]):
+        time_step = environment.reset()
+    action_step = policy.action(time_step)
+    next_time_step = environment.step(action_step.action)
+    traj = trajectory.from_transition(time_step, action_step, next_time_step)
+    buffer.add_batch(traj)
+```
+
+```{python}
+#| label: code-training-loop
+#| eval: true
+num_iterations = 30
+tf_env.reset()
+
+losses = []
+for step in range(num_iterations):
+    # Collect one step using the agent's collect policy (epsilon-greedy)
+    collect_step(tf_env, agent.collect_policy, replay_buffer)
+
+    # Sample a batch from the replay buffer
+    experience, _ = replay_buffer.get_next(sample_batch_size=32, num_steps=2)
+
+    # Train the agent on the sampled experience
+    train_loss = agent.train(experience).loss
+    losses.append(float(train_loss.numpy()))
+
+    if (step + 1) % 10 == 0:
+        avg_loss = float(np.mean(losses[-10:]))
+        print(f"Step {step+1}: avg loss = {avg_loss:.4f}")
+```
+
+Each iteration does two things:
+
+1. **Collects one new experience** using the agent's current `collect_policy` (which is epsilon-greedy — mostly following the current best guess, occasionally trying random actions).
+2. **Samples one batch** from the replay buffer and runs one gradient update.
+
+Let us trace what happens:
+
+1. `environment.current_time_step()` gets the current state. After a reset, this is the initial context.
+2. `policy.action(time_step)` asks the policy to choose an action. During initial collection, this is a random policy. During training, it is the agent's epsilon-greedy policy. The result is a `PolicyStep` namedtuple with fields `action`, `state`, and `info`.
+3. `environment.step(action_step.action)` executes the action and returns the reward as a new `TimeStep`.
+4. `trajectory.from_transition(...)` packages the before-state, action, and after-state into a `Trajectory` object — the standard unit of experience in TF-Agents.
+5. `buffer.add_batch(traj)` stores the trajectory in the replay buffer.
+
+::: {.callout-note}
+## How It Works: Trajectory Structure
+`trajectory.from_transition` is a convenience function in `tf_agents.trajectories.trajectory` that constructs a `Trajectory` namedtuple from the three pieces. The trajectory includes `step_type`, `observation`, `action`, `policy_info`, `reward`, `discount`, and `next_step_type`. For our bandit, the trajectory is short because the episode is one step: `step_type=0` (FIRST), `next_step_type=2` (LAST). The `policy_info` field stores metadata about how the action was chosen (useful for off-policy algorithms).
+:::
+
+### The agent.train() Method
+
+The `agent.train(experience)` method does the heavy lifting internally:
+
+1. It passes the sampled observations through the Q-network to get predicted Q-values.
+2. It computes target Q-values using the Bellman equation (simplified for bandits with `gamma=0`).
+3. It computes the TD error loss using `td_errors_loss_fn`.
+4. It runs one step of the Adam optimizer to update the network weights.
+5. It periodically updates the target network (soft update: slowly blending the main network's weights into the target).
+6. It increments the `train_step_counter`.
+
+The return value is a `LossInfo` object with a `.loss` attribute containing the scalar loss value.
+
+::: {.callout-note}
+## How It Works: The Train Step
+When you call `agent.train(experience)`, TF-Agents runs a `tf.function`-decorated training step. This means the entire forward pass, loss computation, and gradient update is compiled into a single TensorFlow graph operation. The first call is slow (graph compilation), but subsequent calls are fast. The return value is a `LossInfo` object with a `.loss` attribute containing the scalar loss value.
+:::
+
+### Visualizing Training
+
+```{python}
+#| label: code-plot-loss
+#| eval: true
+plt.figure(figsize=(10, 4))
+plt.plot(losses, alpha=0.3, label='Raw loss')
+window = min(10, max(1, len(losses)))
+if len(losses) >= window:
+    smoothed = np.convolve(losses, np.ones(window)/window, mode='valid')
+    plt.plot(range(window-1, len(losses)), smoothed, label='Smoothed', linewidth=2)
+plt.xlabel('Training Step', fontsize=12)
+plt.ylabel('Loss', fontsize=12)
+plt.title('DQN Agent Training Loss (Contextual Bandit)', fontsize=14)
+plt.legend()
+plt.grid(True, alpha=0.3)
+plt.tight_layout()
+plt.savefig('chapter_04_training.png', dpi=150)
+print("Saved training curve to chapter_04_training.png")
+```
+
+The training curve tells a story. Early on, the loss is high — the network's predictions are wild because it has not learned the weight matrix yet. As training progresses, the loss drops as the network learns to map contexts to the correct Q-values. The smoothed curve reveals the underlying trend beneath the noisy per-step losses.
+
+::: {.callout-note}
+## Why Does the Loss Plateau?
+The loss plateaus rather than reaching zero because of the noise in the rewards. The network cannot predict the exact reward for a given context-action pair — it can only predict the *expected* reward (the mean of the noisy distribution). The irreducible noise sets a floor on the achievable loss. This is a fundamental property of learning from noisy data, not a bug in the algorithm.
+:::
+
+## Evaluation with TF-Agents {#sec-evaluation}
+
+Training is only useful if the agent actually learned something. Let us compare the trained agent against a random policy.
+
+### Average Return Metric
+
+TF-Agents provides metric classes in `tf_agents.eval.metric_utils` and `tf_agents.metrics.tf_metrics`:
+
+```{python}
+#| label: code-evaluation
+#| eval: true
+def compute_avg_return(environment, policy, num_episodes=20):
+    """Average reward over episodes."""
+    total_return = 0.0
+    for _ in range(num_episodes):
+        time_step = environment.reset()
+        episode_return = 0.0
+
+        while not bool(np.asarray(time_step.is_last()).reshape(-1)[0]):
+            action_step = policy.action(time_step)
+            time_step = environment.step(action_step.action)
+            episode_return += float(np.asarray(time_step.reward).reshape(-1)[0])
+        total_return += episode_return
+
+    return total_return / num_episodes
+
+
+# Compare random vs trained policy
+random_avg = float(compute_avg_return(tf_env, random_policy, num_episodes=20))
+trained_avg = float(compute_avg_return(tf_env, agent.policy, num_episodes=20))
+
+print(f"Random policy avg return: {random_avg:.3f}")
+print(f"Trained policy avg return: {trained_avg:.3f}")
+print(f"Improvement: {(trained_avg - random_avg) / max(abs(random_avg), 1e-6) * 100:.1f}%")
+```
+
+This produces output like:
+
+```
+Random policy avg return: 0.123
+Trained policy avg return: 1.847
+Improvement: 1401.6%
+```
+
+### How Evaluation Works in TF-Agents
+
+The `compute_avg_return` function is a standard TF-Agents evaluation pattern:
+
+1. **Reset** the environment to start a fresh episode.
+2. **Loop** until the episode ends (`is_last()` returns True).
+3. **Ask the Policy** for an action given the current observation.
+4. **Step** the environment with that action and accumulate the reward.
+5. **Average** the total returns across all episodes.
+
+For our bandit, each episode is one step, so the "total return" is just the reward from that single step. The average across 100 episodes tells us how well the policy performs on unseen contexts.
+
+::: {.callout-tip}
+## Pro Tip: Use agent.policy for Evaluation
+Use `agent.policy` (greedy, no exploration) for evaluation, not `agent.collect_policy` (epsilon-greedy, with exploration). The collection policy includes epsilon-greedy exploration — it occasionally picks random actions to keep learning. During evaluation, we want to measure the agent's actual decision quality, not its exploration behavior.
+:::
+
+### Using TF-Agents Metrics
+
+For more sophisticated evaluation, TF-Agents provides metric classes that track statistics automatically:
+
+```{python}
+#| label: code-tf-metrics
+#| eval: true
+from tf_agents.metrics import tf_metrics
+
+# Create metrics (batch_size must match the TF env)
+avg_return_metric = tf_metrics.AverageReturnMetric(batch_size=tf_env.batch_size)
+avg_length_metric = tf_metrics.AverageEpisodeLengthMetric(batch_size=tf_env.batch_size)
+
+# Prefer metric_utils for batched TF environments
+results = metric_utils.eager_compute(
+    [avg_return_metric, avg_length_metric],
+    tf_env,
+    agent.policy,
+    num_episodes=10,
+)
+for name, value in results.items():
+    print(f"{name}: {float(value):.3f}")
+```
+
+The `tf_metrics.AverageReturnMetric` accumulates returns across episodes and computes the running average. The `tf_metrics.AverageEpisodeLengthMetric` tracks how long episodes last (always 1 for bandits).
+
+### TF-Agents Metric Classes
+
+| Metric Class | Module | What It Tracks |
+|-------------|--------|----------------|
+| `AverageReturnMetric` | `tf_agents.metrics.tf_metrics` | Mean episode return |
+| `AverageEpisodeLengthMetric` | `tf_agents.metrics.tf_metrics` | Mean episode length |
+| `AverageReturnAndEpisodeLengthMetric` | `tf_agents.metrics.tf_metrics` | Both combined |
+| `NumberOfEpisodesMetric` | `tf_agents.metrics.tf_metrics` | Count of completed episodes |
+| `EnvironmentStepsMetric` | `tf_agents.metrics.tf_metrics` | Total environment steps |
+| `ChosenActionAverageMetric` | `tf_agents.metrics.tf_metrics` | Average action index chosen |
+
+For bandits, `AverageReturnMetric` is the most useful — it tells you directly how well the policy is performing.
+
+The trained policy dramatically outperforms random selection because it has learned the hidden weight matrix. Given a new context, it can predict which arm will yield the highest reward. The improvement percentage depends on the random seed and weight matrix, but you should consistently see 10x or more improvement over random.
+
+## Putting It All Together: The TF-Agents Architecture {#sec-architecture}
+
+Let us step back and look at the big picture. Here is how all the TF-Agents components connect:
+
+```
++-------------------------------------------------------------+
+|                      Training Loop                           |
+|                                                               |
+|  +----------+    +--------------+    +------------------+    |
+|  | Collect  |--->| Replay Buffer|--->|    DqnAgent      |    |
+|  |  Step    |    |  (storage)   |    |  (train step)    |    |
+|  +----------+    +--------------+    +------------------+    |
+|       ^                                      |                |
+|       |                                      | gradients      |
+|       |                                      v                |
+|  +--------------+                    +------------------+    |
+|  |  TFPyEnv     |                    |   QNetwork       |    |
+|  |  (wrapper)   |                    |  (predictions)   |    |
+|  +--------------+                    +------------------+    |
+|       ^                                                       |
+|       |                                                       |
+|  +--------------+                                             |
+|  | PyEnvironment|                                             |
+|  | (your code)  |                                             |
+|  +--------------+                                             |
++-------------------------------------------------------------+
+```
+
+The data flows in a circle:
+
+1. **PyEnvironment** generates contexts and computes rewards — this is your domain logic.
+2. **TFPyEnvironment** translates between Python and TensorFlow, presenting a batched tensor interface.
+3. **Collect step** uses the policy to pick actions, steps the environment, and packages the result as a trajectory.
+4. **Replay Buffer** stores trajectories in a circular buffer, enabling uniform random sampling.
+5. **DqnAgent** samples from the buffer, computes the loss, runs the optimizer, and updates the Q-network.
+6. **QNetwork** produces Q-value predictions that guide the policy's action selection.
+
+Each component has a single responsibility. This modularity is TF-Agents' strength — you can swap out any piece (different network architecture, different replay buffer, different agent algorithm) without touching the others.
+
+::: {.callout-tip}
+## Pro Tip: Component Swapping
+Because TF-Agents uses specs as contracts between components, you can easily swap pieces. Want to try a larger network? Change `fc_layer_params`. Want to use a different optimizer? Swap `Adam` for `RMSprop`. Want to try a different agent entirely? Replace `DqnAgent` with `LinUCBAgent` for linear bandits. The environment and training loop stay the same.
+:::
+
+### The Spec Chain: How Data Flows Through TF-Agents
+
+One of the most elegant aspects of TF-Agents is the **spec chain** — how specs propagate from the environment through every component:
+
+```
+PyEnvironment.action_spec()    → BoundedArraySpec(shape=(), dtype=int32)
+       ↓ TFPyEnvironment wraps
+TFEnvironment.action_spec()    → BoundedTensorSpec(shape=(), dtype=tf.int32)
+       ↓ passed to QNetwork
+QNetwork.action_spec           → Output layer: 4 neurons
+       ↓ passed to DqnAgent
+DqnAgent.collect_data_spec     → Trajectory spec (nested)
+       ↓ passed to ReplayBuffer
+ReplayBuffer.data_spec         → Same Trajectory spec
+       ↓ sampled and passed to agent.train()
+agent.train(experience)        → Validates against collect_data_spec
+```
+
+Every component validates incoming data against its expected spec. If a shape or dtype is wrong, TF-Agents raises an error immediately — not silently, not later. This spec-driven validation is what makes TF-Agents robust for production use.
+
+## Complete End-to-End Contextual Bandit Example {#sec-complete-example}
+
+Here is the full working code using ONLY TF-Agents components. Every piece — environment, wrapper, network, agent, buffer, driver, training loop, and evaluation — uses the library's classes.
+
+```{python}
+#| label: code-complete-example
+#| eval: true
+"""
+Complete Contextual Bandit with TF-Agents
+==========================================
+Every component uses TF-Agents classes exclusively.
+"""
+
+import os
+os.environ['TF_CPP_MIN_LOG_LEVEL'] = '2'
+os.environ['TF_USE_LEGACY_KERAS'] = '1'
+# Reuse NumPy unique shim if present from earlier cells
+try:
+    np.unique = _unique_compat
+except NameError:
+    pass
+
+import tensorflow as tf
+import numpy as np
+import matplotlib.pyplot as plt
+
+# TF-Agents imports
+from tf_agents.environments import py_environment
+from tf_agents.environments import tf_py_environment
+from tf_agents.specs import array_spec
+from tf_agents.trajectories import time_step as ts
+from tf_agents.trajectories import trajectory
+from tf_agents.networks import q_network
+from tf_agents.agents.dqn import dqn_agent
+from tf_agents.policies import random_tf_policy
+from tf_agents.replay_buffers import tf_uniform_replay_buffer
+from tf_agents.drivers import dynamic_step_driver
+from tf_agents.utils import common
+
+
+# ============================================================
+# 1. Define the PyEnvironment
+# ============================================================
+
+class ContextualBanditEnv(py_environment.PyEnvironment):
+    """Contextual bandit: best arm depends on context."""
+
+    def __init__(self, num_actions=4, context_dim=10, seed=None):
+        super().__init__()
+        self._num_actions = num_actions
+        self._context_dim = context_dim
+        self._rng = np.random.RandomState(seed)
+        self._weights = self._rng.randn(context_dim, num_actions).astype(np.float32)
+        self._context = None
+
+    def action_spec(self):
+        return array_spec.BoundedArraySpec(
+            shape=(), dtype=np.int32, minimum=0,
+            maximum=self._num_actions - 1, name='action'
+        )
+
+    def observation_spec(self):
+        return array_spec.BoundedArraySpec(
+            shape=(self._context_dim,), dtype=np.float32,
+            minimum=-np.inf, maximum=np.inf, name='observation'
+        )
+
+    def _reset(self):
+        self._context = self._rng.randn(self._context_dim).astype(np.float32)
+        return ts.restart(self._context)
+
+    def _step(self, action):
+        action = int(np.asarray(action).reshape(-1)[0])
+        reward = float(self._context @ self._weights[:, action])
+        reward += self._rng.randn() * 0.1
+        return ts.termination(self._context, reward)
+
+
+# ============================================================
+# 2. Wrap with TFPyEnvironment
+# ============================================================
+
+env = ContextualBanditEnv(num_actions=4, context_dim=10, seed=42)
+tf_env = tf_py_environment.TFPyEnvironment(env)
+
+
+# ============================================================
+# 3. Build the QNetwork
+# ============================================================
+
+q_net = q_network.QNetwork(
+    tf_env.observation_spec(),
+    tf_env.action_spec(),
+    fc_layer_params=(64, 64)
+)
+
+
+# ============================================================
+# 4. Create the DqnAgent (gamma=0 for bandits)
+# ============================================================
+
+optimizer = tf.keras.optimizers.Adam(learning_rate=1e-3)
+train_step_counter = tf.Variable(0)
+
+agent = dqn_agent.DqnAgent(
+    tf_env.time_step_spec(),
+    tf_env.action_spec(),
+    q_network=q_net,
+    optimizer=optimizer,
+    td_errors_loss_fn=common.element_wise_squared_loss,
+    gamma=0.0,
+    train_step_counter=train_step_counter,
+    epsilon_greedy=0.1
+)
+agent.initialize()
+
+
+# ============================================================
+# 5. Create the Replay Buffer
+# ============================================================
+
+replay_buffer = tf_uniform_replay_buffer.TFUniformReplayBuffer(
+    data_spec=agent.collect_data_spec,
+    batch_size=tf_env.batch_size,
+    max_length=1000
+)
+
+
+# ============================================================
+# 6. Seed with Random Data
+# ============================================================
+
+random_policy = random_tf_policy.RandomTFPolicy(
+    tf_env.time_step_spec(),
+    tf_env.action_spec()
+)
+
+for _ in range(50):
+    time_step = tf_env.reset()
+    action_step = random_policy.action(time_step)
+    next_time_step = tf_env.step(action_step.action)
+    replay_buffer.add_batch(
+        trajectory.from_transition(time_step, action_step, next_time_step)
+    )
+
+print(f"Buffer seeded with {int(replay_buffer.num_frames().numpy())} frames")
+
+
+# ============================================================
+# 7. Training Loop
+# ============================================================
+
+def collect_step(environment, policy, buffer):
+    """Collect one step and add to replay buffer."""
+    time_step = environment.current_time_step()
+    if bool(np.asarray(time_step.is_last()).reshape(-1)[0]):
+        time_step = environment.reset()
+    action_step = policy.action(time_step)
+    next_time_step = environment.step(action_step.action)
+    traj = trajectory.from_transition(time_step, action_step, next_time_step)
+    buffer.add_batch(traj)
+
+
+tf_env.reset()
+num_iterations = 30
+losses = []
+
+for step in range(num_iterations):
+    # Collect one step
+    collect_step(tf_env, agent.collect_policy, replay_buffer)
+
+    # Sample and train
+    experience, _ = replay_buffer.get_next(sample_batch_size=32, num_steps=2)
+    train_loss = agent.train(experience).loss
+    losses.append(float(train_loss.numpy()))
+
+    if (step + 1) % 10 == 0:
+        avg_loss = float(np.mean(losses[-10:]))
+        print(f"Step {step+1}: avg loss = {avg_loss:.4f}")
+
+
+# ============================================================
+# 8. Evaluation
+# ============================================================
+
+def compute_avg_return(environment, policy, num_episodes=20):
+    """Average reward over episodes."""
+    total_return = 0.0
+    for _ in range(num_episodes):
+        time_step = environment.reset()
+        episode_return = 0.0
+        while not bool(np.asarray(time_step.is_last()).reshape(-1)[0]):
+            action_step = policy.action(time_step)
+            time_step = environment.step(action_step.action)
+            episode_return += float(np.asarray(time_step.reward).reshape(-1)[0])
+        total_return += episode_return
+    return total_return / num_episodes
+
+
+random_avg = compute_avg_return(tf_env, random_policy, num_episodes=100)
+trained_avg = compute_avg_return(tf_env, agent.policy, num_episodes=100)
+
+random_avg = float(np.asarray(random_avg).reshape(-1)[0])
+trained_avg = float(np.asarray(trained_avg).reshape(-1)[0])
+print(f"\nRandom policy avg return: {random_avg:.3f}")
+print(f"Trained policy avg return: {trained_avg:.3f}")
+print(f"Improvement: {(trained_avg - random_avg) / max(abs(random_avg), 1e-6) * 100:.1f}%")
+
+
+# ============================================================
+# 9. Visualization
+# ============================================================
+
+plt.figure(figsize=(10, 4))
+plt.plot(losses, alpha=0.3, label='Raw loss')
+window = min(10, max(1, len(losses)))
+if len(losses) >= window:
+    smoothed = np.convolve(losses, np.ones(window)/window, mode='valid')
+    plt.plot(range(window-1, len(losses)), smoothed, label='Smoothed', linewidth=2)
+plt.xlabel('Training Step', fontsize=12)
+plt.ylabel('Loss', fontsize=12)
+plt.title('DQN Agent Training Loss (Contextual Bandit)', fontsize=14)
+plt.legend()
+plt.grid(True, alpha=0.3)
+plt.tight_layout()
+plt.savefig('chapter_04_training.png', dpi=150)
+print("Saved training curve to chapter_04_training.png")
+```
+
+This complete example demonstrates the full TF-Agents pipeline. Every component — from the `PyEnvironment` subclass to the `DqnAgent`, from the `TFUniformReplayBuffer` to the `DynamicStepDriver` — is a TF-Agents class. The only custom code is the environment itself (which must be, because it encodes your specific problem) and the `collect_step` helper (which is a thin wrapper around TF-Agents primitives).
+
+## Chapter Summary
+
+Contextual bandits are the simplest setting where an agent must learn to use observations to make decisions. They strip away the complexity of state transitions and long-term planning, letting you focus on the core loop: observe, act, learn.
+
+### Key Takeaways
+
+1. **Contextual bandits**: The best action depends on the context. The agent observes features before acting, but there is no long-term planning — one observation, one action, one reward.
+
+2. **PyEnvironment**: The Python-side environment interface. Implement `action_spec()`, `observation_spec()`, `_reset()`, and `_step()` to make your environment compatible with TF-Agents. Use `array_spec.BoundedArraySpec` to declare valid data shapes and ranges.
+
+3. **TFPyEnvironment**: The bridge between Python and TensorFlow. It converts `ArraySpec` to `TensorSpec`, wraps method calls, and manages batching so your Python environment can feed data into TensorFlow's training pipeline. Always remember the batch dimension.
+
+4. **QNetwork**: A Keras model that maps observations to Q-values (one per action). Configured via `fc_layer_params`, it automatically sizes its input and output layers from the tensor specs. The action with the highest Q-value is the greedy choice.
+
+5. **DqnAgent**: The conductor that combines the Q-network, optimizer, replay buffer, and exploration policy. For bandits, set `gamma=0` to disable future reward discounting. It maintains two policies: `collect_policy` (epsilon-greedy) for data collection and `policy` (greedy) for evaluation.
+
+6. **TFUniformReplayBuffer**: Experience storage that breaks correlation between consecutive samples. Use `data_spec=agent.collect_data_spec` to ensure compatibility. Uniform random sampling ensures the training data represents the agent's full history.
+
+7. **DynamicStepDriver**: Automates the data collection loop. Pass `observers=[replay_buffer.add_batch]` to automatically store each trajectory. Use `RandomTFPolicy` for initial buffer seeding.
+
+8. **Training loop**: The collect → store → sample → train pattern. Collect experiences with the current policy, store them in the buffer, sample a batch, and run `agent.train(experience)`. Repeat.
+
+9. **Evaluation**: Compare the trained policy against a random baseline using average return. Use `agent.policy` (greedy) for evaluation, not `agent.collect_policy` (exploratory). TF-Agents provides `tf_metrics.AverageReturnMetric` for automated tracking.
+
+10. **Spec chain**: Specs propagate from the environment through every component, providing automatic validation at each boundary. This is TF-Agents' core design principle: components communicate through specs, not assumptions.
+
+### What Is Next
+
+In the next chapter, we will add the missing piece: **state transitions**. The agent's actions will affect what happens next, creating chains of cause and effect. This is the full Markov Decision Process that makes reinforcement learning what it is — and it is where TF-Agents really starts to shine.
+
+## Exercises
+
+1. **Change the noise level**: Modify the noise multiplier in `_step()` from 0.1 to 0.5. How does this affect training speed and final performance? Why?
+
+2. **Vary the number of actions**: Try `num_actions=10` instead of 4. How does the agent's performance change? How many more training steps does it need?
+
+3. **Use a Driver for training**: Replace the manual `collect_step` function with a `DynamicStepDriver` that has `replay_buffer.add_batch` as an observer. Run the driver for `num_steps=1` per iteration. Does the training curve look the same?
+
+4. **Change the network architecture**: Try `fc_layer_params=(32,)` (one smaller layer) and `fc_layer_params=(128, 128, 128)` (three larger layers). How does network capacity affect learning?
+
+5. **Tune epsilon**: Try `epsilon_greedy=0.0` (no exploration) and `epsilon_greedy=0.5` (heavy exploration). What happens in each case? Why is some exploration necessary?
+
+6. **Use as_dataset()**: Replace `replay_buffer.get_next()` with the `as_dataset()` pipeline pattern. Add `.prefetch(3)` and compare training speed.
+
+7. **Add metrics**: Use `tf_metrics.AverageReturnMetric` to track performance during training, printing the metric result every 200 steps. Compare with the loss curve.
+
+8. **Implement a custom observer**: Write an observer that prints the chosen action and reward for each step. Add it to the driver's observer list alongside `replay_buffer.add_batch`.

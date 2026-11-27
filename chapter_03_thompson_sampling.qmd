@@ -1,0 +1,1157 @@
+---
+title: "Chapter 3: Thompson Sampling and Bayesian Bandits"
+author: "Hands-On Reinforcement Learning with TF-Agents"
+format: 
+  html:
+    toc: true
+    toc-depth: 3
+    number-sections: true
+  pdf:
+    documentclass: report
+    number-sections: true
+---
+
+```{python}
+#| label: setup
+#| eval: true
+import os
+os.environ['TF_CPP_MIN_LOG_LEVEL'] = '2'
+os.environ['TF_USE_LEGACY_KERAS'] = '1'
+
+import tensorflow as tf
+import tensorflow_probability as tfp
+tfd = tfp.distributions
+
+import numpy as np
+import matplotlib.pyplot as plt
+```
+
+## Introduction
+
+> *"A frequentist says: 'I believe the coin lands heads 50 percent of the time.' A Bayesian says: 'I believe there is a 50 percent chance that the coin lands heads 50 percent of the time, a 30 percent chance it lands heads 60 percent of the time, and a 20 percent chance it is a trick coin that always lands heads.' The Bayesian carries more uncertainty — and that uncertainty is a superpower."*
+
+In Chapter 2, you met the multi-armed bandit and learned two strategies for balancing exploration and exploitation: **epsilon-greedy**, which flips a coin to decide whether to explore, and **UCB**, which uses confidence bounds to favor uncertain arms. Both are clever. Both work. But both share a blind spot: they treat each arm's expected reward as a single number — a point estimate.
+
+This chapter introduces a fundamentally different way of thinking. Instead of asking "what is the best estimate for arm 2's reward?", Thompson Sampling asks "what is the full distribution of plausible rewards for arm 2, given everything I have seen so far?" And then it **samples** from that distribution to make a decision.
+
+The result is an algorithm that is simpler, more elegant, and often more effective than either epsilon-greedy or UCB. It requires no hyperparameters. It automatically balances exploration and exploitation. And it emerges naturally from a Bayesian view of the world.
+
+### What Makes Thompson Sampling Different
+
+Imagine you are at a casino with three slot machines. You have played each one a few times:
+
+| Machine | Pulls | Wins | Win Rate |
+|---------|-------|------|----------|
+| Machine 1 | 10 | 7 | 0.70 |
+| Machine 2 | 3 | 2 | 0.67 |
+| Machine 3 | 20 | 8 | 0.40 |
+
+A point-estimate approach (like epsilon-greedy) says: "Machine 1 has the highest win rate at 0.70, so play Machine 1." But a Bayesian looks at this differently. Machine 2 has only been played 3 times — its true win rate could easily be 0.80 or 0.90. Machine 1 has been played 10 times, so we are more confident about its rate. Machine 3 has been played 20 times and looks bad — we are fairly confident it is a loser.
+
+Thompson Sampling captures this intuition mathematically. Instead of maintaining a single number per arm, it maintains a **probability distribution** — a curve that represents all plausible values for that arm's true reward rate, weighted by how likely each value is given the data. When it is time to choose, it draws one random sample from each arm's distribution and picks the arm whose sample is highest.
+
+::: {.callout-note}
+## Key Insight: Uncertainty as a First-Class Citizen
+Epsilon-greedy says: "I know the best arm, but I will randomly explore sometimes." UCB says: "I will add a bonus to uncertain arms." Thompson Sampling says: "I do not know the best arm — I have a distribution over what it might be — and I will act according to that uncertainty." The difference is philosophical: Thompson Sampling does not *add* exploration on top of its knowledge. Exploration *emerges* from its honest representation of what it does not know.
+:::
+
+### The Casino Analogy Revisited
+
+Think of each arm's reward rate not as a number, but as a **cloud of possibilities**. Early on, the cloud is wide and flat — almost any reward rate seems plausible. As you pull the arm and collect data, the cloud narrows and sharpens around the true rate. Thompson Sampling reaches into each cloud, grabs a random handful, and compares the handfuls. The arm whose handful looks best gets played.
+
+This is not a gimmick. It is a principled way of acting under uncertainty, and it turns out to be remarkably effective.
+
+## 3.1 The Bayesian Perspective
+
+### Point Estimates vs. Distributions
+
+Most introductory statistics courses teach the **frequentist** approach: collect data, compute a statistic (mean, variance, proportion), and treat that statistic as the truth. If arm 2 has produced 7 wins out of 10 pulls, the frequentist estimate of its win rate is 0.7. Full stop.
+
+The **Bayesian** approach says: "0.7 is my best guess, but I am not certain. My uncertainty depends on how much data I have seen." With 10 pulls, the true rate could plausibly be anywhere from 0.4 to 0.95. With 10,000 pulls, the true rate is probably very close to 0.7.
+
+The Bayesian encodes this uncertainty as a **probability distribution** over the unknown parameter. Instead of saying "the win rate is 0.7," the Bayesian says "the win rate is described by a distribution centered at 0.7, with a width that reflects my confidence."
+
+| Approach | Representation | Uncertainty Captured? |
+|----------|---------------|----------------------|
+| Frequentist (point estimate) | Single number: 0.7 | No |
+| Bayesian (distribution) | Full curve over [0, 1] | Yes |
+
+: Frequentist vs. Bayesian representations of uncertainty {#tbl-frequentist-vs-bayesian}
+
+### Prior, Likelihood, Posterior
+
+Bayesian reasoning follows a simple recipe, captured by **Bayes' Theorem**:
+
+```
+posterior ∝ likelihood × prior
+```
+
+Let us unpack each ingredient with an analogy.
+
+**Prior** — *What you believed before seeing the data.* Imagine walking into the casino for the first time. You have never seen these machines. Your prior might be: "I have no idea — any win rate between 0 and 1 seems equally plausible." Or, if you have been to casinos before, your prior might be: "Most machines pay out around 30 to 50 percent."
+
+**Likelihood** — *How well each possible parameter value explains the data you observed.* You pull arm 2 ten times and get 7 wins. The likelihood asks: "If the true win rate were 0.5, how likely is it that I would see 7 out of 10? If it were 0.7, how likely? If it were 0.9, how likely?"
+
+**Posterior** — *What you believe after combining your prior with the data.* You start with your prior, multiply by the likelihood, and normalize. The result is your updated belief — the posterior distribution.
+
+::: {.callout-note}
+## How It Works: Bayes' Theorem in Plain English
+Bayes' Theorem says: take what you believed before (the prior), weigh it by how well each possibility explains what you just saw (the likelihood), and you get what you should believe now (the posterior). It is a formal way of updating your beliefs in light of evidence. The beauty is that you can keep doing this: today's posterior becomes tomorrow's prior. Every new data point refines your belief.
+:::
+
+### The Updating Cycle
+
+```
+Prior → Observe Data → Likelihood → Posterior → New Prior → Observe Data → ...
+```
+
+Each pull of the arm is a data point. Each data point sharpens the posterior. Over time, the distribution concentrates around the true parameter value.
+
+**Analogy**: Imagine you are trying to guess someone's height. Your prior is "most adults are between 5 and 6.5 feet tall." You see the person from across the room — your likelihood updates: "they look about 5'10"." You get closer and compare them to a doorframe — your posterior sharpens: "probably between 5'9" and 5'11"." You measure them with a tape — your posterior becomes a spike at exactly 5'10.5". Each observation narrows the range of plausible values.
+
+## 3.2 Beta Distribution for Bernoulli Bandits
+
+### Why the Beta Distribution?
+
+For bandit problems where the reward is binary (win or lose, click or no click, success or failure), the **Beta distribution** is the natural choice for representing uncertainty about the reward rate.
+
+The Beta distribution is defined on the interval [0, 1] — exactly where probabilities live. It is parameterized by two positive numbers, conventionally called **alpha** and **beta**:
+
+- **alpha** controls the "weight" of successes.
+- **beta** controls the "weight" of failures.
+
+The mean of Beta(alpha, beta) is alpha / (alpha + beta). So if alpha = 7 and beta = 3, the mean is 0.7 — matching our observed win rate of 7 out of 10.
+
+But the Beta distribution gives us much more than a mean. It gives us a full shape:
+
+| alpha | beta | Mean | Shape | Interpretation |
+|-------|------|------|-------|---------------|
+| 1 | 1 | 0.5 | Flat uniform | "I know nothing" |
+| 2 | 2 | 0.5 | Bell-shaped, centered | "I think it is fair, mildly" |
+| 7 | 3 | 0.7 | Skewed right, peaked | "7 wins, 3 losses" |
+| 70 | 30 | 0.7 | Narrow spike at 0.7 | "700 wins, 300 losses — confident" |
+| 1 | 10 | 0.09 | Heavily left-skewed | "Almost certainly a loser" |
+
+: Beta distribution shapes for different parameters {#tbl-beta-shapes}
+
+### The Conjugate Prior Property
+
+The Beta distribution has a magical property: it is the **conjugate prior** for the Bernoulli (coin-flip) likelihood. This means that if your prior is Beta(alpha, beta) and you observe a win, your posterior is Beta(alpha + 1, beta). If you observe a loss, your posterior is Beta(alpha, beta + 1).
+
+The update rule is embarrassingly simple:
+
+```
+Win:  Beta(α, β) → Beta(α + 1, β)
+Loss: Beta(α, β) → Beta(α, β + 1)
+```
+
+No integrals. No numerical optimization. Just increment a counter.
+
+::: {.callout-tip}
+## Pro Tip: The +1 in the Prior
+When people say "alpha = successes + 1, beta = failures + 1," the +1 comes from choosing a **uniform prior** — Beta(1, 1), which is flat across [0, 1]. This says "before seeing any data, all reward rates are equally likely." You can choose different priors: Beta(0.5, 0.5) is the Jeffreys prior (non-informative), Beta(2, 2) says "I think the rate is probably around 0.5." The uniform prior Beta(1, 1) is the most common default.
+:::
+
+### Visual Intuition: How the Distribution Sharpens
+
+```{python}
+#| label: code-beta-visualization
+#| eval: true
+import numpy as np
+import matplotlib.pyplot as plt
+import tensorflow_probability as tfp
+tfd = tfp.distributions
+
+x = np.linspace(0.001, 0.999, 500)
+
+fig, axes = plt.subplots(1, 3, figsize=(15, 4))
+
+# After 1 pull: 1 win, 0 losses
+beta_1 = tfd.Beta(2, 1)  # 1 win + 1 prior, 0 losses + 1 prior
+axes[0].plot(x, beta_1.prob(x).numpy(), linewidth=2)
+axes[0].set_title('After 1 pull (1W, 0L)\nBeta(2, 1)')
+axes[0].set_xlabel('True reward rate')
+axes[0].set_ylabel('Density')
+axes[0].axvline(0.5, color='gray', linestyle='--', alpha=0.5)
+
+# After 10 pulls: 7 wins, 3 losses
+beta_10 = tfd.Beta(8, 4)  # 7 wins + 1, 3 losses + 1
+axes[1].plot(x, beta_10.prob(x).numpy(), linewidth=2)
+axes[1].set_title('After 10 pulls (7W, 3L)\nBeta(8, 4)')
+axes[1].set_xlabel('True reward rate')
+axes[1].axvline(0.7, color='red', linestyle='--', alpha=0.5)
+
+# After 100 pulls: 70 wins, 30 losses
+beta_100 = tfd.Beta(71, 31)  # 70 wins + 1, 30 losses + 1
+axes[2].plot(x, beta_100.prob(x).numpy(), linewidth=2)
+axes[2].set_title('After 100 pulls (70W, 30L)\nBeta(71, 31)')
+axes[2].set_xlabel('True reward rate')
+axes[2].axvline(0.7, color='red', linestyle='--', alpha=0.5)
+
+plt.tight_layout()
+plt.savefig('chapter_03_beta_sharpening.png', dpi=150)
+print("Saved beta distribution visualization")
+```
+
+The progression tells a story:
+
+1. **After 1 pull**: The distribution is a straight line sloping upward. We have almost no information — the true rate could be anywhere from 0.2 to 0.95. The distribution is wide and uncertain.
+
+2. **After 10 pulls**: The distribution has formed a clear peak around 0.7. We are starting to get a sense of the arm's quality, but there is still meaningful uncertainty. The true rate could plausibly be 0.5 or 0.85.
+
+3. **After 100 pulls**: The distribution is a narrow spike centered at 0.7. We are quite confident. The true rate is very unlikely to be below 0.55 or above 0.85.
+
+**Analogy**: The Beta distribution is like a **spotlight** shining on the true reward rate. Early on, the spotlight is wide and dim — it illuminates a large area but tells you little. As you collect data, the spotlight narrows and brightens, focusing more and more tightly on the true value.
+
+### Sampling from the Beta Distribution
+
+Here is the key move that makes Thompson Sampling work: instead of using the mean of the Beta distribution as your estimate, you **draw a random sample** from it.
+
+```{python}
+#| label: code-beta-sampling
+#| eval: true
+# Arm with 7 wins, 3 losses (plus uniform prior)
+beta_dist = tfd.Beta(8, 4)
+
+# Draw 5 samples
+samples = beta_dist.sample(5)
+print(f"Samples: {samples.numpy()}")
+print(f"Mean: {beta_dist.mean().numpy():.3f}")
+print(f"Std: {beta_dist.stddev().numpy():.3f}")
+```
+
+Each sample is a plausible value for the true reward rate, drawn in proportion to how likely that value is. If the distribution is wide (little data), the samples will be spread out — reflecting high uncertainty. If the distribution is narrow (lots of data), the samples will cluster tightly around the mean.
+
+This is the engine of Thompson Sampling's exploration: uncertain arms produce widely varying samples, so they sometimes get lucky and get chosen. Well-understood arms produce consistent samples, so they are chosen when they are genuinely good.
+
+## 3.3 Thompson Sampling Algorithm
+
+### Step-by-Step Walkthrough
+
+Thompson Sampling for Bernoulli bandits follows this algorithm:
+
+```
+Initialize: For each arm k, set α_k = 1, β_k = 1  (uniform prior)
+
+For each round t = 1, 2, 3, ...:
+    1. For each arm k:
+       Sample θ_k ~ Beta(α_k, β_k)
+    2. Choose arm a = argmax_k(θ_k)
+    3. Pull arm a and observe reward r (0 or 1)
+    4. Update:
+       If r = 1 (win): α_a ← α_a + 1
+       If r = 0 (loss): β_a ← β_a + 1
+```
+
+Let us trace through a concrete example with three arms whose true win rates are 0.3, 0.5, and 0.7.
+
+### Round-by-Round Trace
+
+| Round | Arm 1 Sample | Arm 2 Sample | Arm 3 Sample | Chosen | Reward | Update |
+|-------|-------------|-------------|-------------|--------|--------|--------|
+| 1 | 0.62 | 0.45 | 0.31 | Arm 1 | 0 (loss) | β₁ = 2 |
+| 2 | 0.38 | 0.71 | 0.55 | Arm 2 | 1 (win) | α₂ = 2 |
+| 3 | 0.29 | 0.44 | 0.82 | Arm 3 | 1 (win) | α₃ = 2 |
+| 4 | 0.51 | 0.33 | 0.67 | Arm 3 | 1 (win) | α₃ = 3 |
+| 5 | 0.41 | 0.58 | 0.73 | Arm 3 | 0 (loss) | β₃ = 2 |
+
+: Thompson Sampling trace for 3-arm bandit {#tbl-ts-trace}
+
+Notice what happens: in Round 1, Arm 1 gets a lucky high sample (0.62) even though its true rate is only 0.3. Thompson Sampling explores it and discovers it is a loser (reward = 0). In Round 2, Arm 2 gets a lucky sample and turns out to be decent. By Round 3, Arm 3 (the best arm) starts getting chosen and keeps winning.
+
+As the rounds progress, the Beta distributions for Arms 1 and 2 will remain wide (because they are pulled less often), while Arm 3's distribution will sharpen. But occasionally, Arms 1 or 2 will still get a lucky sample and get pulled — this is the automatic exploration.
+
+### Why It Automatically Balances Exploration and Exploitation
+
+Thompson Sampling does not need an epsilon parameter or a confidence bonus. The balance emerges from the mathematics:
+
+**Exploitation**: The best arm has the highest posterior mean. Most of the time, its sample will be the highest, so it gets chosen.
+
+**Exploration**: Uncertain arms have wide posterior distributions. Wide distributions occasionally produce very high samples — high enough to beat the current best. The less data you have on an arm, the wider its distribution, and the more often it gets a lucky sample.
+
+**Natural decay**: As you pull an arm and learn its true rate, its distribution narrows. A narrow distribution rarely produces outlier samples. So an arm that has been thoroughly explored and found to be mediocre will stop getting chosen — not because we told it to, but because the math naturally stops sampling high values from it.
+
+**Analogy**: Thompson Sampling is like a **restaurant critic** who maintains a list of restaurants with both a rating and a confidence level. When deciding where to eat, the critic doesn't just pick the highest-rated restaurant. Instead, they imagine what each restaurant *might* be like tonight (sampling from their uncertainty) and go to whichever sounds best. A new restaurant with few reviews has high uncertainty — it might be amazing, so it gets a chance. A well-reviewed mediocre restaurant has low uncertainty — it is probably mediocre, so it rarely wins the imaginary draw.
+
+### No Hyperparameters Needed
+
+Compare this to epsilon-greedy:
+
+| Parameter | Epsilon-Greedy | UCB | Thompson Sampling |
+|-----------|---------------|-----|-------------------|
+| Exploration rate | ε (must be chosen) | c (confidence scaling) | None |
+| Decay schedule | Often needed | Not needed | Not needed |
+| Tuning required | Yes | Yes | No |
+| Theoretical grounding | Heuristic | Confidence bounds | Bayesian posterior |
+
+: Hyperparameter comparison {#tbl-hyperparameter-comparison}
+
+Thompson Sampling is **parameter-free** (assuming a uniform prior). You do not need to tune epsilon. You do not need to schedule a decay. You just maintain the Beta parameters and sample.
+
+::: {.callout-warning}
+## Common Pitfall: The Prior Does Matter (Sometimes)
+While Thompson Sampling is often described as "parameter-free," the choice of prior can matter in practice. Beta(1, 1) — the uniform prior — is a reasonable default. But if you have domain knowledge (e.g., "click-through rates are typically between 1% and 5%"), you can encode it in a more informative prior. A poorly chosen prior can slow early learning, though the effect washes out as data accumulates.
+:::
+
+## 3.4 Gaussian Thompson Sampling
+
+### For Continuous Rewards
+
+So far we have assumed binary rewards: win or lose, click or no click. But many real-world problems have **continuous rewards**: revenue in dollars, latency in milliseconds, a rating from 1 to 5.
+
+For continuous rewards, the natural conjugate pair is the **Normal-Normal** model:
+
+- The reward distribution is Normal with unknown mean μ and known variance σ².
+- The prior on μ is Normal with mean μ₀ and variance σ₀².
+- The posterior on μ is also Normal.
+
+### Normal-Normal Conjugacy
+
+If your prior is μ ~ Normal(μ₀, σ₀²) and you observe n data points with sample mean x̄ and known observation variance σ², the posterior is:
+
+```
+μ | data ~ Normal(μ_n, σ_n²)
+
+where:
+  σ_n² = 1 / (1/σ₀² + n/σ²)
+  μ_n  = σ_n² × (μ₀/σ₀² + n×x̄/σ²)
+```
+
+The update has a beautiful interpretation: the posterior mean is a **weighted average** of the prior mean and the sample mean, where the weights are the precisions (inverse variances). More data (larger n) shifts the weight toward the sample mean. A stronger prior (smaller σ₀²) shifts the weight toward the prior mean.
+
+### Mean and Variance Updates
+
+For Thompson Sampling with Gaussian rewards, the algorithm is:
+
+```
+Initialize: For each arm k, set μ_k = 0, σ²_k = 1  (prior parameters)
+            Set observation variance σ² (known or estimated)
+
+For each round t:
+    1. For each arm k:
+       Compute posterior: μ_post, σ²_post
+       Sample θ_k ~ Normal(μ_post, σ²_post)
+    2. Choose arm a = argmax_k(θ_k)
+    3. Pull arm a and observe reward r
+    4. Update arm a's sufficient statistics:
+       n_a ← n_a + 1
+       sum_a ← sum_a + r
+       Recompute posterior μ_post, σ²_post
+```
+
+The posterior variance σ²_post shrinks as n increases — the more data you have, the more certain you are about the mean. This shrinking variance is what drives the exploration-exploitation tradeoff: uncertain arms (small n) have wide posteriors and occasionally sample high values; well-understood arms (large n) have narrow posteriors and sample consistently.
+
+```{python}
+#| label: code-gaussian-ts-update
+#| eval: true
+def gaussian_posterior_update(prior_mean, prior_var, obs_var, data_sum, n):
+    """Compute Normal-Normal posterior parameters."""
+    precision_prior = 1.0 / prior_var
+    precision_data = n / obs_var
+    posterior_var = 1.0 / (precision_prior + precision_data)
+    posterior_mean = posterior_var * (
+        prior_mean * precision_prior + data_sum * precision_data / n * n / n
+    )
+    # Simplified:
+    posterior_mean = posterior_var * (
+        prior_mean / prior_var + data_sum / obs_var
+    )
+    return posterior_mean, posterior_var
+
+# Example: prior N(0, 1), observed 5 data points with mean 0.6, obs_var = 1
+post_mean, post_var = gaussian_posterior_update(
+    prior_mean=0.0, prior_var=1.0,
+    obs_var=1.0, data_sum=3.0, n=5
+)
+print(f"Posterior mean: {post_mean:.3f}")
+print(f"Posterior variance: {post_var:.3f}")
+```
+
+### Unknown Variance
+
+In practice, the observation variance σ² is rarely known. There are two common approaches:
+
+1. **Estimate it from data**: Maintain a running estimate of the variance for each arm using the sample variance. This breaks the exact conjugacy but works well in practice.
+
+2. **Use a Normal-Inverse-Gamma prior**: This is the full conjugate prior for Normal data with unknown mean and variance. It is more complex but fully Bayesian. For most applications, approach 1 is sufficient.
+
+```{python}
+#| label: code-gaussian-ts-with-variance-estimation
+#| eval: true
+class GaussianArm:
+    """Track sufficient statistics for a Gaussian Thompson Sampling arm."""
+    
+    def __init__(self, prior_mean=0.0, prior_var=1.0):
+        self.prior_mean = prior_mean
+        self.prior_var = prior_var
+        self.n = 0
+        self.sum_rewards = 0.0
+        self.sum_sq_rewards = 0.0
+    
+    def posterior_mean(self, obs_var):
+        """Compute posterior mean given observation variance."""
+        precision_prior = 1.0 / self.prior_var
+        precision_data = self.n / obs_var if self.n > 0 else 0
+        if precision_prior + precision_data == 0:
+            return self.prior_mean
+        post_var = 1.0 / (precision_prior + precision_data)
+        return post_var * (self.prior_mean * precision_prior + 
+                          self.sum_rewards / obs_var)
+    
+    def posterior_var(self, obs_var):
+        """Compute posterior variance."""
+        precision_prior = 1.0 / self.prior_var
+        precision_data = self.n / obs_var if self.n > 0 else 0
+        return 1.0 / (precision_prior + precision_data)
+    
+    def estimate_obs_variance(self):
+        """Estimate observation variance from data."""
+        if self.n < 2:
+            return self.prior_var  # Fallback
+        mean = self.sum_rewards / self.n
+        var = (self.sum_sq_rewards / self.n) - mean ** 2
+        return max(var, 1e-6)  # Ensure positive
+    
+    def update(self, reward):
+        """Update sufficient statistics."""
+        self.n += 1
+        self.sum_rewards += reward
+        self.sum_sq_rewards += reward ** 2
+    
+    def sample(self, obs_var=None):
+        """Sample from posterior."""
+        if obs_var is None:
+            obs_var = self.estimate_obs_variance()
+        mu = self.posterior_mean(obs_var)
+        var = self.posterior_var(obs_var)
+        return tf.random.normal([], mean=mu, stddev=tf.sqrt(var))
+```
+
+## 3.5 TensorFlow Implementation
+
+Now let us build a complete Thompson Sampling agent in TensorFlow, using `tfp.distributions.Beta` for the Bayesian updates, `tf.Variable` for mutable parameters, and `@tf.function` for performance.
+
+### Beta Thompson Sampling in TensorFlow
+
+```{python}
+#| label: code-beta-ts-tf
+#| eval: true
+class ThompsonSamplingAgent:
+    """
+    Thompson Sampling agent for Bernoulli bandits using TensorFlow.
+    
+    Maintains Beta(alpha, beta) posterior for each arm.
+    Alpha = successes + 1 (uniform prior)
+    Beta = failures + 1 (uniform prior)
+    """
+    
+    def __init__(self, num_arms, seed=None):
+        self.num_arms = num_arms
+        
+        # tf.Variable for mutable parameters
+        # Start with uniform prior: Beta(1, 1) for each arm
+        self.alphas = tf.Variable(
+            tf.ones(num_arms, dtype=tf.float32),
+            name='alphas', trainable=False
+        )
+        self.betas = tf.Variable(
+            tf.ones(num_arms, dtype=tf.float32),
+            name='betas', trainable=False
+        )
+        
+        self.seed = seed
+    
+    @tf.function
+    def select_action(self):
+        """
+        Thompson Sampling action selection:
+        1. Sample from each arm's Beta posterior
+        2. Return the arm with the highest sample
+        """
+        # Create Beta distributions for all arms
+        # Beta(alphas[i], betas[i]) for arm i
+        samples = tfp.distributions.Beta(
+            concentration1=self.alphas,
+            concentration0=self.betas
+        ).sample(seed=self.seed)
+        
+        # Pick the arm with the highest sample
+        return tf.argmax(samples, output_type=tf.int32)
+    
+    @tf.function
+    def update(self, action, reward):
+        """
+        Update the posterior for the chosen arm.
+        reward is 0 (loss) or 1 (win).
+
+        Note: indexing a Variable with a Tensor (e.g. self.alphas[action])
+        returns a SymbolicTensor under @tf.function, which has no
+        assign_add(). Use scatter_nd_add on the Variable itself instead.
+        """
+        # Increment alpha for a win, beta for a loss
+        indices = [[action]]
+        self.alphas.scatter_nd_add(indices, [reward])
+        self.betas.scatter_nd_add(indices, [1.0 - reward])
+    
+    def get_posterior_means(self):
+        """Return the mean of each arm's posterior."""
+        return self.alphas / (self.alphas + self.betas)
+    
+    def get_posterior_samples(self, num_samples=1000):
+        """Return samples from each arm's posterior for visualization."""
+        dist = tfp.distributions.Beta(
+            concentration1=self.alphas,
+            concentration0=self.betas
+        )
+        return dist.sample(num_samples)
+```
+
+### Key TensorFlow Concepts
+
+**tfp.distributions.Beta**: TensorFlow Probability's Beta distribution. The parameters are `concentration1` (alpha) and `concentration0` (beta). It supports batched operations — you can create a Beta distribution for all arms at once by passing vectors of alphas and betas.
+
+**tf.Variable**: Unlike regular tensors, `tf.Variable` objects are mutable. We use them to store the alpha and beta parameters because they change after every pull. The `trainable=False` flag tells TensorFlow not to include these in gradient computations — they are updated manually, not by an optimizer.
+
+**tf.random for sampling**: `Beta.sample()` draws random values from the distribution. With `seed` set, the samples are reproducible.
+
+**@tf.function**: Decorating methods with `@tf.function` compiles them into TensorFlow graphs. The first call is slow (graph tracing), but subsequent calls are fast. This matters when running thousands of rounds.
+
+### Running a Simulation
+
+```{python}
+#| label: code-ts-simulation
+#| eval: true
+def run_thompson_sampling(num_arms, true_rates, num_rounds, seed=42):
+    """
+    Run Thompson Sampling on a Bernoulli bandit.
+    
+    Args:
+        num_arms: Number of arms
+        true_rates: List of true reward probabilities for each arm
+        num_rounds: Number of rounds to run
+        seed: Random seed for reproducibility
+    
+    Returns:
+        cumulative_regret: Array of cumulative regret over time
+        actions: Array of chosen actions
+        rewards: Array of observed rewards
+    """
+    tf.random.set_seed(seed)
+    np.random.seed(seed)
+    
+    agent = ThompsonSamplingAgent(num_arms, seed=seed)
+    true_rates = tf.constant(true_rates, dtype=tf.float32)
+    
+    cumulative_regret = []
+    actions = []
+    rewards = []
+    current_regret = 0.0
+    best_rate = tf.reduce_max(true_rates)
+    
+    for t in range(num_rounds):
+        # Select action
+        action = agent.select_action()
+        
+        # Generate reward (Bernoulli with true rate)
+        reward = tf.cast(
+            tf.random.uniform([]) < true_rates[action],
+            tf.float32
+        )
+        
+        # Update agent
+        agent.update(action, reward)
+        
+        # Track regret
+        current_regret += (best_rate - true_rates[action]).numpy()
+        cumulative_regret.append(current_regret)
+        actions.append(action.numpy())
+        rewards.append(reward.numpy())
+    
+    return np.array(cumulative_regret), np.array(actions), np.array(rewards)
+
+# Run with 5 arms
+true_rates = [0.1, 0.3, 0.5, 0.7, 0.9]
+regret, actions, rewards = run_thompson_sampling(
+    num_arms=5,
+    true_rates=true_rates,
+    num_rounds=1000,
+    seed=42
+)
+
+print(f"Final cumulative regret: {regret[-1]:.1f}")
+print(f"Optimal arm (index 4) chosen {np.sum(actions == 4)} / {len(actions)} times")
+```
+
+### Visualizing Posterior Evolution
+
+```{python}
+#| label: code-posterior-evolution
+#| eval: true
+def plot_posterior_evolution(true_rates, num_rounds=1000, seed=42):
+    """Show how Beta posteriors evolve over time."""
+    num_arms = len(true_rates)
+    agent = ThompsonSamplingAgent(num_arms, seed=seed)
+    true_rates_tf = tf.constant(true_rates, dtype=tf.float32)
+    
+    # Snapshots at these rounds
+    checkpoints = [10, 50, 200, num_rounds]
+    checkpoint_data = {cp: {'alphas': [], 'betas': []} for cp in checkpoints}
+    
+    for t in range(num_rounds):
+        action = agent.select_action()
+        reward = tf.cast(
+            tf.random.uniform([]) < true_rates_tf[action],
+            tf.float32
+        )
+        agent.update(action, reward)
+        
+        if t + 1 in checkpoints:
+            checkpoint_data[t + 1]['alphas'] = agent.alphas.numpy()
+            checkpoint_data[t + 1]['betas'] = agent.betas.numpy()
+    
+    x = np.linspace(0.001, 0.999, 500)
+    fig, axes = plt.subplots(2, 2, figsize=(12, 8))
+    axes = axes.flatten()
+    
+    for idx, cp in enumerate(checkpoints):
+        ax = axes[idx]
+        data = checkpoint_data[cp]
+        for arm_idx in range(num_arms):
+            alpha = data['alphas'][arm_idx]
+            beta = data['betas'][arm_idx]
+            dist = tfd.Beta(alpha, beta)
+            ax.plot(x, dist.prob(x).numpy(), 
+                   label=f'Arm {arm_idx} (true={true_rates[arm_idx]})',
+                   linewidth=1.5)
+        ax.set_title(f'After {cp} rounds')
+        ax.set_xlabel('Reward rate')
+        ax.set_ylabel('Density')
+        ax.legend(fontsize=7)
+        ax.axvline(true_rates[-1], color='black', linestyle='--', alpha=0.3)
+    
+    plt.tight_layout()
+    plt.savefig('chapter_03_posterior_evolution.png', dpi=150)
+    print("Saved posterior evolution plot")
+
+plot_posterior_evolution([0.1, 0.3, 0.5, 0.7, 0.9])
+```
+
+The posterior evolution plot tells the story of learning:
+
+1. **After 10 rounds**: All distributions are wide. The agent has barely started exploring. Some arms have been pulled once or twice; others not at all.
+
+2. **After 50 rounds**: The distributions for frequently-pulled arms are starting to separate. The best arm (0.9) is pulling ahead. The worst arm (0.1) is being identified as a loser.
+
+3. **After 200 rounds**: The best arm's distribution is narrowing around 0.9. The worst arms' distributions are concentrated near their true rates. The agent is mostly exploiting now.
+
+4. **After 1000 rounds**: The best arm's distribution is a sharp spike at 0.9. The agent almost always chooses it. The other arms' distributions are frozen — they are rarely pulled, so their parameters barely change.
+
+## 3.6 Comparison with Epsilon-Greedy and UCB
+
+### Empirical Performance Comparison
+
+Let us run all three algorithms side by side and compare their cumulative regret.
+
+```{python}
+#| label: code-comparison-algorithms
+#| eval: true
+class EpsilonGreedyAgent:
+    """Epsilon-greedy agent for Bernoulli bandits."""
+    
+    def __init__(self, num_arms, epsilon=0.1):
+        self.num_arms = num_arms
+        self.epsilon = epsilon
+        self.counts = tf.Variable(tf.zeros(num_arms, dtype=tf.float32),
+                                  trainable=False)
+        self.sums = tf.Variable(tf.zeros(num_arms, dtype=tf.float32),
+                                trainable=False)
+    
+    @tf.function
+    def select_action(self):
+        if tf.random.uniform([]) < self.epsilon:
+            return tf.cast(tf.random.uniform([], maxval=self.num_arms),
+                          tf.int32)
+        means = tf.where(
+            self.counts > 0,
+            self.sums / self.counts,
+            tf.ones_like(self.sums) * float('inf')
+        )
+        return tf.argmax(means, output_type=tf.int32)
+    
+    @tf.function
+    def update(self, action, reward):
+        indices = [[action]]
+        self.counts.scatter_nd_add(indices, [1.0])
+        self.sums.scatter_nd_add(indices, [reward])
+
+
+class UCBAgent:
+    """Upper Confidence Bound agent for Bernoulli bandits."""
+    
+    def __init__(self, num_arms, c=2.0):
+        self.num_arms = num_arms
+        self.c = c
+        self.counts = tf.Variable(tf.zeros(num_arms, dtype=tf.float32),
+                                  trainable=False)
+        self.sums = tf.Variable(tf.zeros(num_arms, dtype=tf.float32),
+                                trainable=False)
+        self.total_pulls = tf.Variable(0.0, trainable=False)
+    
+    @tf.function
+    def select_action(self):
+        # Pull each arm at least once
+        unpulled = tf.where(self.counts == 0)
+        if tf.shape(unpulled)[0] > 0:
+            return tf.cast(unpulled[0][0], tf.int32)
+        
+        means = self.sums / self.counts
+        bonus = self.c * tf.sqrt(tf.math.log(self.total_pulls) / self.counts)
+        ucb_values = means + bonus
+        return tf.argmax(ucb_values, output_type=tf.int32)
+    
+    @tf.function
+    def update(self, action, reward):
+        indices = [[action]]
+        self.counts.scatter_nd_add(indices, [1.0])
+        self.sums.scatter_nd_add(indices, [reward])
+        self.total_pulls.assign_add(1.0)
+
+
+def run_algorithm(agent_class, agent_kwargs, true_rates, num_rounds, seed=42):
+    """Generic runner for any bandit algorithm."""
+    tf.random.set_seed(seed)
+    np.random.seed(seed)
+    
+    agent = agent_class(len(true_rates), **agent_kwargs)
+    true_rates_tf = tf.constant(true_rates, dtype=tf.float32)
+    best_rate = tf.reduce_max(true_rates_tf)
+    
+    cumulative_regret = []
+    current_regret = 0.0
+    
+    for t in range(num_rounds):
+        action = agent.select_action()
+        reward = tf.cast(
+            tf.random.uniform([]) < true_rates_tf[action],
+            tf.float32
+        )
+        agent.update(action, reward)
+        current_regret += (best_rate - true_rates_tf[action]).numpy()
+        cumulative_regret.append(current_regret)
+    
+    return np.array(cumulative_regret)
+```
+
+### Running the Comparison
+
+```{python}
+#| label: code-run-comparison
+#| eval: true
+true_rates = [0.1, 0.3, 0.5, 0.7, 0.9]
+num_rounds = 5000
+num_seeds = 20
+
+# Average over multiple seeds for smooth curves
+all_regrets = {'Thompson Sampling': [], 'Epsilon-Greedy': [], 'UCB': []}
+
+for seed in range(num_seeds):
+    ts_regret = run_algorithm(
+        ThompsonSamplingAgent, {}, true_rates, num_rounds, seed=seed
+    )
+    eg_regret = run_algorithm(
+        EpsilonGreedyAgent, {'epsilon': 0.1}, true_rates, num_rounds, seed=seed
+    )
+    ucb_regret = run_algorithm(
+        UCBAgent, {'c': 2.0}, true_rates, num_rounds, seed=seed
+    )
+    
+    all_regrets['Thompson Sampling'].append(ts_regret)
+    all_regrets['Epsilon-Greedy'].append(eg_regret)
+    all_regrets['UCB'].append(ucb_regret)
+
+# Plot
+fig, ax = plt.subplots(figsize=(10, 6))
+colors = {'Thompson Sampling': 'blue', 'Epsilon-Greedy': 'orange', 'UCB': 'green'}
+
+for name, regrets in all_regrets.items():
+    mean_regret = np.mean(regrets, axis=0)
+    std_regret = np.std(regrets, axis=0)
+    rounds = range(num_rounds)
+    ax.plot(rounds, mean_regret, label=name, color=colors[name], linewidth=2)
+    ax.fill_between(rounds, mean_regret - std_regret,
+                    mean_regret + std_regret, alpha=0.15, color=colors[name])
+
+ax.set_xlabel('Round', fontsize=12)
+ax.set_ylabel('Cumulative Regret', fontsize=12)
+ax.set_title('Regret Comparison: Thompson Sampling vs. Epsilon-Greedy vs. UCB',
+             fontsize=14)
+ax.legend(fontsize=11)
+ax.grid(True, alpha=0.3)
+plt.tight_layout()
+plt.savefig('chapter_03_regret_comparison.png', dpi=150)
+print("Saved regret comparison plot")
+```
+
+### What You Will See
+
+The regret curves typically show:
+
+| Algorithm | Early Rounds | Late Rounds | Why |
+|-----------|-------------|-------------|-----|
+| Thompson Sampling | Moderate regret | Lowest regret | Explores efficiently, then exploits |
+| Epsilon-Greedy | High regret | Linear regret growth | Constant ε means constant exploration |
+| UCB | High regret (initial exploration) | Low regret (logarithmic) | Aggressive early exploration, then settles |
+
+: Regret behavior comparison {#tbl-regret-behavior}
+
+**Epsilon-greedy** has **linear regret** in the long run because it keeps exploring with probability ε forever. Even after it knows the best arm, it still picks a random arm ε fraction of the time.
+
+**UCB** has **logarithmic regret** — it explores aggressively early on (pulling each arm at least once and giving bonuses to uncertain arms), then settles into exploitation as the confidence bounds shrink.
+
+**Thompson Sampling** also has **logarithmic regret** theoretically, and in practice it often outperforms UCB because its exploration is more targeted. It does not waste pulls on arms that are clearly suboptimal — the posterior naturally suppresses their sampling probability.
+
+### When Thompson Sampling Shines
+
+1. **Many arms**: With dozens or hundreds of arms, epsilon-greedy wastes most of its exploration budget on clearly bad arms. Thompson Sampling's posterior naturally focuses exploration on the promising candidates.
+
+2. **Non-stationary environments**: If the true reward rates change over time, Thompson Sampling adapts quickly because the posterior updates with every observation. (Though you may want to add a discount factor or sliding window.)
+
+3. **When you have prior knowledge**: If you know something about the reward rates before starting, you can encode it in the prior. Epsilon-greedy and UCB have no mechanism for incorporating prior knowledge.
+
+4. **Complex reward structures**: Thompson Sampling generalizes naturally to non-Bernoulli rewards (Gaussian, Poisson, etc.) by changing the likelihood and conjugate prior. Epsilon-greedy and UCB require ad-hoc modifications.
+
+### When Thompson Sampling Struggles
+
+1. **Model misspecification**: Thompson Sampling assumes a specific reward model (e.g., Bernoulli). If the true reward distribution is very different from the assumed model, the posterior will be wrong, and the algorithm can perform poorly. For example, if rewards are actually bimodal but you assume Bernoulli, the Beta posterior will converge to the mean and miss the structure.
+
+2. **Computational cost**: For complex models (e.g., neural network posteriors), sampling from the posterior can be expensive. Epsilon-greedy is essentially free — just compare means and flip a coin.
+
+3. **Adversarial environments**: If an adversary is actively trying to fool you by changing rewards based on your behavior, Thompson Sampling's Bayesian assumptions break down. UCB's worst-case guarantees are stronger in adversarial settings.
+
+4. **Delayed feedback**: If rewards arrive with a delay (e.g., a user clicks an ad but converts three days later), Thompson Sampling's sequential update assumption is violated. Specialized variants are needed.
+
+### Theoretical Regret Bounds
+
+The theoretical guarantees for Thompson Sampling are impressive:
+
+| Algorithm | Regret Bound | Reference |
+|-----------|-------------|-----------|
+| Epsilon-Greedy (fixed ε) | O(T) — linear | Trivial |
+| Epsilon-Greedy (decaying ε) | O(log T) | With proper schedule |
+| UCB1 | O(log T) | Auer et al. (2002) |
+| Thompson Sampling | O(log T) | Agrawal & Goyal (2012) |
+| Thompson Sampling | O(√(KT log T)) | Kaufmann et al. (2012) |
+
+: Theoretical regret bounds for bandit algorithms {#tbl-regret-bounds}
+
+The O(log T) bound means that cumulative regret grows logarithmically with time — very slowly. After the initial exploration phase, the algorithm makes very few mistakes. This is the best you can do in the stochastic bandit setting.
+
+::: {.callout-note}
+## How It Works: What Regret Means
+Regret measures the cost of not always picking the best arm. If the best arm has reward rate 0.9 and you pick an arm with rate 0.5, your instantaneous regret is 0.4. Cumulative regret is the sum of these costs over all rounds. A good algorithm keeps cumulative regret low — it learns quickly and then mostly picks the best arm. Logarithmic regret means the algorithm makes O(log T) mistakes over T rounds — after the learning phase, mistakes are rare.
+:::
+
+## 3.7 Connecting to TF-Agents
+
+### Bayesian Thinking in TF-Agents
+
+You might wonder: "TF-Agents is a deep reinforcement learning library. Where does Thompson Sampling fit?" The answer is deeper than you might think.
+
+TF-Agents agents do not output point estimates — they output **distributions**. This is not an accident. It is a design choice that reflects the same Bayesian philosophy that underlies Thompson Sampling.
+
+### Policy Distributions in ActorDistributionNetwork
+
+Recall from Chapter 1 that `ActorDistributionNetwork` maps observations to a **probability distribution** over actions:
+
+```{python}
+#| label: code-actor-distribution-network
+#| eval: true
+import numpy as np
+from tf_agents.environments import suite_gym, tf_py_environment
+from tf_agents.networks import actor_distribution_network
+
+# Compatibility shim: TF-Agents CategoricalProjectionNetwork does
+# int(np.unique(...)), which breaks under NumPy 2.x (1-d arrays are
+# not directly int()-convertible). Coerce single-value unique results.
+_orig_unique = np.unique
+def _unique_compat(ar, *args, **kwargs):
+    out = _orig_unique(ar, *args, **kwargs)
+    if isinstance(out, np.ndarray) and out.ndim >= 1 and out.size >= 1:
+        class _Compat(np.ndarray):
+            def __int__(self):
+                return int(np.asarray(self).reshape(-1)[0])
+        return np.asarray(out).view(_Compat)
+    return out
+np.unique = _unique_compat
+
+# Create the environment first — networks need observation/action specs
+env = tf_py_environment.TFPyEnvironment(suite_gym.load('CartPole-v1'))
+
+actor_net = actor_distribution_network.ActorDistributionNetwork(
+    env.observation_spec(),
+    env.action_spec(),
+    fc_layer_params=(64, 64)
+)
+
+# The network outputs a distribution over actions (not a point estimate)
+observation = tf.zeros((1,) + env.observation_spec().shape)
+action_dist, _ = actor_net(
+    observation,
+    step_type=tf.zeros((1,), dtype=tf.int32),
+    network_state=()
+)
+
+print(f"Distribution type: {type(action_dist).__name__}")
+print(f"Sampled action: {action_dist.sample().numpy()}")
+print(f"Action probabilities: {action_dist.probs_parameter().numpy()}")
+
+# For discrete actions, this is a Categorical distribution over logits
+# For continuous actions, it is a Normal (often via TanhNormalProjectionNetwork)
+```
+
+The network does not say "take action 2." It says "action 0 has probability 0.1, action 1 has probability 0.3, action 2 has probability 0.5, action 3 has probability 0.1." And then the policy **samples** from this distribution to choose an action.
+
+This is Thompson Sampling's core idea, scaled up to deep learning: **maintain uncertainty, sample from it, act on the sample**.
+
+### The Philosophical Link
+
+| Concept | Thompson Sampling | TF-Agents (ActorDistributionNetwork) |
+|---------|------------------|-------------------------------------|
+| Representation | Beta distribution per arm | Neural network → distribution parameters |
+| Uncertainty | Posterior width (alpha, beta) | Distribution entropy / variance |
+| Decision | Sample from posterior, pick argmax | Sample from output distribution |
+| Exploration | Emerges from posterior width | Emerges from distribution entropy |
+| Learning | Bayesian update | Gradient descent on policy loss |
+
+: Thompson Sampling vs. TF-Agents distributional policies {#tbl-ts-vs-tfagents}
+
+The key insight is that **both approaches use distributions, not point estimates, to make decisions**. Thompson Sampling uses analytically tractable posteriors (Beta, Normal). TF-Agents uses neural networks to parameterize distributions (Categorical, Normal, etc.). The mathematics is different, but the philosophy is the same: uncertainty is a first-class citizen.
+
+### Distributional RL and Uncertainty Estimation
+
+TF-Agents goes even further with **distributional RL**, where the agent learns the full distribution of returns, not just the expected value. This is a direct extension of the Bayesian idea: instead of asking "what is the expected reward?", ask "what is the full distribution of possible rewards?"
+
+```{python}
+#| label: code-distributional-rl-concept
+#| eval: true
+# In distributional RL, the Q-network outputs a distribution over returns
+# instead of a single Q-value.
+
+# Conceptual example (not a real TF-Agents class):
+# dist_q_network outputs parameters of a distribution over Q-values
+# For each action, instead of Q(s, a) = 5.3, you get:
+#   Q(s, a) ~ Distribution(mean=5.3, variance=2.1)
+
+# This allows the agent to reason about risk:
+# - High variance = uncertain = worth exploring
+# - Low variance = confident = safe to exploit
+```
+
+### Why This Matters for Exploration in Deep RL
+
+The connection between Thompson Sampling and TF-Agents is not just philosophical — it has practical implications for exploration:
+
+1. **Entropy regularization** (used in SAC): The agent is rewarded for maintaining high-entropy (uncertain) policies. This is Thompson Sampling's "wide posterior = more exploration" idea, implemented as a loss term.
+
+2. **Bootstrapped ensembles** (used in some TF-Agents extensions): Train multiple Q-networks on different data subsets. The disagreement between networks approximates posterior uncertainty. Sample from the ensemble to get Thompson Sampling-like behavior.
+
+3. **Noisy networks**: Add learnable noise to network weights. The noise parameters are optimized to produce appropriate exploration. This is a parameterized version of Thompson Sampling's posterior sampling.
+
+```{python}
+#| label: code-entropy-regularization
+#| eval: true
+# SAC (Soft Actor-Critic) in TF-Agents uses entropy regularization:
+from tf_agents.agents.sac import sac_agent
+
+# The agent maximizes: E[reward] + α × H(policy)
+# where H(policy) is the entropy of the action distribution
+# and α controls the exploration-exploitation tradeoff
+
+# This is Thompson Sampling's philosophy:
+# "Be uncertain when you should be uncertain,
+#  and let that uncertainty guide your exploration."
+```
+
+::: {.callout-note}
+## Key Insight: Distributions Are the Language of RL
+Every major RL algorithm in TF-Agents — from REINFORCE to PPO to SAC — works with distributions, not point estimates. The policy outputs a distribution. The agent samples from it. The loss function encourages the distribution to put more mass on good actions. This is the deep learning version of Thompson Sampling: maintain a distribution over what works, sample from it, and update based on feedback.
+:::
+
+## 3.8 Practical Applications
+
+Thompson Sampling is not just a theoretical curiosity. It is deployed at scale in some of the world's most impactful systems.
+
+### Clinical Trials
+
+In a clinical trial, patients are assigned to different treatment arms. The goal is twofold: identify the best treatment (scientific objective) and maximize patient outcomes (ethical objective). These goals conflict — a purely scientific trial would assign patients equally to all arms, even if one arm is clearly better.
+
+Thompson Sampling resolves this tension naturally:
+
+1. **Early in the trial**: All treatments have wide posteriors (little data). Thompson Sampling explores all arms fairly.
+
+2. **As data accumulates**: The posterior for the best treatment narrows and shifts upward. Thompson Sampling increasingly assigns patients to the better treatment.
+
+3. **By the end**: Most patients receive the best treatment, while enough data has been collected on all arms to draw statistical conclusions.
+
+This is called an **adaptive clinical trial design**, and it is ethically superior to fixed randomization because it minimizes the number of patients receiving inferior treatments.
+
+```
+Patient 1  →  Sample posteriors  →  Assign to Arm A  →  Outcome: Success  →  Update Arm A
+Patient 2  →  Sample posteriors  →  Assign to Arm B  →  Outcome: Failure  →  Update Arm B
+Patient 3  →  Sample posteriors  →  Assign to Arm A  →  Outcome: Success  →  Update Arm A
+...
+Patient N  →  Sample posteriors  →  Mostly Arm A     →  (most get the best treatment)
+```
+
+**Analogy**: A fixed-randomization trial is like a restaurant that serves every dish equally, even after customers have clearly declared their favorites. An adaptive trial is like a chef who adjusts the menu based on what people enjoy — while still occasionally trying new recipes to make sure they have not missed something better.
+
+### A/B/n Testing at Scale
+
+Traditional A/B testing runs for a fixed duration, splits traffic evenly, and declares a winner at the end. This is wasteful: during the test, half the users see the inferior variant.
+
+Thompson Sampling enables **multi-armed bandit testing**:
+
+1. Start with equal traffic allocation across all variants.
+2. After each conversion (or batch of conversions), update the posteriors.
+3. Sample from the posteriors and allocate traffic proportionally.
+4. Over time, more traffic flows to the better variants.
+
+Companies like Google, Microsoft, and Netflix use bandit-based testing for everything from search result ranking to thumbnail selection. The savings are enormous: if you have 100 million users and the better variant converts 2% more, shifting traffic early saves millions of dollars.
+
+| Approach | Traffic to Best Variant | Total Conversions | Test Duration |
+|----------|------------------------|-------------------|---------------|
+| Fixed A/B (50/50) | 50% during test, 100% after | Lower | Fixed |
+| Thompson Sampling | Starts at 25%, grows to 90%+ | Higher | Adaptive |
+
+: A/B testing comparison {#tbl-ab-testing}
+
+### Recommendation Systems
+
+Every time you open YouTube, Netflix, or Spotify, a recommendation system must choose what to show you. This is a contextual bandit problem:
+
+- **Context**: Your watch history, time of day, device, mood (inferred from behavior).
+- **Actions**: Which video, movie, or song to recommend.
+- **Reward**: Did you watch it? How long? Did you like it?
+
+Thompson Sampling is used in production recommendation systems because:
+
+1. **It handles uncertainty gracefully**: New content has little data, so its posterior is wide. It gets a fair chance to prove itself.
+
+2. **It scales**: With millions of items, you cannot maintain a Beta distribution for each one. But you can use hierarchical models or embedding-based Thompson Sampling, where items are represented in a latent space and the posterior is over the embedding parameters.
+
+3. **It adapts**: User preferences change. Thompson Sampling's posterior updates continuously, so it tracks changing tastes.
+
+```{python}
+#| label: code-recommendation-ts
+#| eval: true
+# Conceptual: Thompson Sampling for recommendation
+# Each item has a Beta posterior over click-through rate
+
+class RecommendationBandit:
+    def __init__(self, num_items):
+        self.alphas = tf.Variable(tf.ones(num_items), trainable=False)
+        self.betas = tf.Variable(tf.ones(num_items), trainable=False)
+    
+    def recommend(self, user_context, top_k=5):
+        """Sample from posteriors and return top-k items."""
+        samples = tfp.distributions.Beta(
+            self.alphas, self.betas
+        ).sample()
+        
+        # In practice, you would modulate samples by user context
+        # e.g., samples *= context_relevance(user_context)
+        
+        top_indices = tf.argsort(samples, direction='DESCENDING')[:top_k]
+        return top_indices
+    
+    def update(self, item_index, clicked):
+        """Update posterior based on user feedback."""
+        indices = [[item_index]]
+        clicked = tf.cast(clicked, tf.float32)
+        self.alphas.scatter_nd_add(indices, [clicked])
+        self.betas.scatter_nd_add(indices, [1.0 - clicked])
+```
+
+### Dynamic Pricing
+
+An e-commerce platform must set prices for products. Too high, and customers do not buy. Too low, and you leave money on the table. The optimal price depends on demand, which is unknown and may vary by customer segment, time of day, and competitor prices.
+
+Thompson Sampling for dynamic pricing:
+
+1. **Model**: Each price point is an arm. The reward is revenue (price × purchase_indicator).
+2. **Prior**: Start with a broad prior over purchase probabilities at each price.
+3. **Update**: After each customer interaction, update the posterior for the chosen price.
+4. **Sample**: Sample from each price's posterior and pick the price with the highest expected revenue.
+
+The key insight: Thompson Sampling naturally balances the tension between learning the demand curve (exploring different prices) and maximizing revenue (exploiting the current best price).
+
+**Analogy**: Setting prices without Thompson Sampling is like a street vendor who picks a price on day one and never changes it. With Thompson Sampling, the vendor is like a skilled haggler — they try different prices, learn what customers will pay, and gradually converge on the sweet spot.
+
+### Other Applications
+
+| Domain | Arms | Reward | Why Thompson Sampling |
+|--------|------|--------|----------------------|
+| Network routing | Paths | Latency | Continuous rewards → Gaussian TS |
+| Ad bidding | Bid amounts | Win × value | Balances spend vs. conversions |
+| Portfolio allocation | Assets | Returns | Handles correlated rewards |
+| Hyperparameter tuning | Configurations | Validation score | Efficient search |
+| Crowdsourcing | Workers | Task quality | Identifies reliable workers |
+
+: Additional Thompson Sampling applications {#tbl-ts-applications}
+
+## Chapter Summary
+
+Thompson Sampling represents a fundamentally different approach to the exploration-exploitation tradeoff. Instead of adding exploration on top of point estimates, it lets exploration emerge naturally from a honest representation of uncertainty.
+
+### Key Takeaways
+
+1. **Bayesian perspective**: Treat unknown parameters as distributions, not point estimates. The posterior captures both your best guess and your confidence in it.
+
+2. **Beta-Bernoulli conjugacy**: For binary rewards, Beta(alpha, beta) is the natural posterior. Alpha counts successes (plus prior), beta counts failures (plus prior). Updates are trivial: increment the appropriate counter.
+
+3. **Thompson Sampling algorithm**: Sample from each arm's posterior, pick the arm with the highest sample. No hyperparameters. Exploration emerges from posterior width.
+
+4. **Gaussian Thompson Sampling**: For continuous rewards, use Normal-Normal conjugacy. The posterior mean is a precision-weighted average of prior and data. The posterior variance shrinks with more data.
+
+5. **TensorFlow implementation**: `tfp.distributions.Beta` for posteriors, `tf.Variable` for mutable parameters, `@tf.function` for performance. The batched nature of TFP makes multi-arm sampling a single operation.
+
+6. **Regret bounds**: Thompson Sampling achieves O(log T) regret — the same theoretical guarantee as UCB, and often better empirical performance. Epsilon-greedy with fixed epsilon has linear regret.
+
+7. **Connection to TF-Agents**: TF-Agents agents output distributions, not point estimates. ActorDistributionNetwork, entropy regularization in SAC, and bootstrapped ensembles all reflect the same Bayesian philosophy: uncertainty guides exploration.
+
+8. **Real-world impact**: Thompson Sampling powers adaptive clinical trials, multi-armed bandit A/B testing, recommendation systems, and dynamic pricing at scale.
+
+### The Big Picture
+
+```
+Frequentist: "The parameter is a fixed number. Estimate it."
+Bayesian:    "The parameter is unknown. Represent your uncertainty."
+Thompson:    "Sample from your uncertainty. Act on the sample."
+TF-Agents:   "Parameterize your uncertainty with a neural network. Sample from it."
+```
+
+Each step is a generalization of the previous one. Thompson Sampling is the bridge between simple bandit algorithms and the distributional policies of deep reinforcement learning.
+
+### What Is Next
+
+In Chapter 4, we will add **context** to the bandit problem. Instead of choosing arms blindly, the agent will observe features of the current situation before deciding. This is the contextual bandit — the setting where Thompson Sampling meets machine learning, and where the foundations of TF-Agents' architecture become essential.
+
+::: {.callout-note}
+## Exercises
+
+1. **Prior sensitivity**: Run Thompson Sampling with Beta(1, 1), Beta(0.5, 0.5), and Beta(2, 2) priors on a 5-arm bandit. How does the choice of prior affect early performance? Does it matter after 10,000 rounds?
+
+2. **Gaussian TS implementation**: Implement Gaussian Thompson Sampling with unknown variance (using the sample variance estimate). Compare it to Beta Thompson Sampling on a bandit with continuous rewards in [0, 1].
+
+3. **Non-stationary bandit**: Modify the Thompson Sampling agent to handle changing reward rates. One approach: use a sliding window of recent observations to recompute the posterior. Another: add a discount factor to old observations. Compare the two approaches.
+
+4. **Regret analysis**: Prove (or numerically verify) that epsilon-greedy with fixed epsilon has linear regret. Show that decaying epsilon (ε_t = 1/t) achieves logarithmic regret.
+
+5. **Thompson Sampling with neural networks**: Instead of Beta posteriors, use a neural network to predict the parameters of a Beta distribution for each arm. Train it with gradient descent. Compare to the analytical Beta-Bernoulli approach.
+
+6. **Multi-play bandit**: Modify Thompson Sampling to select the top-k arms at each round (instead of just one). This is relevant for recommendation systems where you show multiple items. How does the regret change?
+
+7. **Delayed feedback simulation**: Simulate a bandit where rewards arrive with a random delay (0 to 10 rounds). Modify Thompson Sampling to handle this. How much does the delay hurt performance?
+
+8. **Adversarial test**: Create an adversarial bandit where the reward rates change based on which arm you pick (the adversary punishes your favorite arm). Compare Thompson Sampling, UCB, and epsilon-greedy. Which is most robust?
+:::

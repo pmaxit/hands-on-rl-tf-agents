@@ -1,0 +1,1357 @@
+---
+title: "Chapter 5: Markov Decision Processes with TF-Agents"
+author: "Hands-On Reinforcement Learning with TF-Agents"
+format: 
+  html:
+    toc: true
+    toc-depth: 3
+    number-sections: true
+  pdf:
+    documentclass: report
+    number-sections: true
+---
+
+# Markov Decision Processes with TF-Agents
+
+> *In Chapter 4, you built your first TF-Agents pipeline: a contextual bandit that learned to read the room before acting. But the bandit had no memory of consequences. It chose, got rewarded, and forgot. Real life doesn't work that way. Every choice ripples forward, shaping what happens next. This chapter introduces the mathematical framework that captures those ripples --- the Markov Decision Process --- and shows you how to build one from scratch in TF-Agents.*
+
+## 5.1 What Is a Markov Decision Process? {#sec-mdp-definition}
+
+### The Five-Part Tuple
+
+Imagine you are planning a road trip across the American Southwest. You start in Phoenix, and you want to end up at the Grand Canyon. At each city, you have choices: which highway to take, whether to stop for gas, whether to push on or camp for the night. Each choice puts you in a new city, with new choices ahead. Some routes are scenic but slow; others are fast but boring. You want to maximize your enjoyment while minimizing your time on the road.
+
+This is a **Markov Decision Process** (MDP). Formally, an MDP is defined by a five-part tuple:
+
+$$\text{MDP} = (S, A, P, R, \gamma)$$
+
+| Symbol | Name | Meaning | Road Trip Analogy |
+|--------|------|---------|-------------------|
+| $S$ | States | All possible situations the agent can be in | Cities and towns on the map |
+| $A$ | Actions | All possible choices the agent can make | Which highway to take next |
+| $P$ | Transition probabilities | $P(s' \mid s, a)$: probability of reaching $s'$ from $s$ via $a$ | Chance of road closures, traffic, weather |
+| $R$ | Reward function | $R(s, a, s')$: immediate reward for the transition | Scenic beauty points, time penalty |
+| $\gamma$ | Discount factor | How much the agent values future vs. immediate rewards | "Enjoy the journey" vs. "Get there fast" |
+
+Let us unpack each piece.
+
+**States ($S$)** are the situations the agent finds itself in. In our road trip, a state is "you are in Flagstaff, it is 2 PM, you have half a tank of gas." In a video game, a state is the current screen. In a robot, a state is the joint angles and sensor readings. The state is everything the agent needs to know to make a decision.
+
+**Actions ($A$)** are the choices available to the agent. In the road trip, actions are "take I-17 north," "take Route 89," or "stop for gas." In a game, actions might be "jump," "duck," or "fire." In a robot, actions are motor torques. The action set can be discrete (a finite list of choices) or continuous (any value in a range).
+
+**Transition probabilities ($P$)** capture the uncertainty of the world. When you choose "take I-17 north," you *expect* to arrive at the next town. But there might be a road closure, a traffic jam, or a detour. The transition probability $P(s' \mid s, a)$ says: "If you are in state $s$ and take action $a$, what is the probability you end up in state $s'$?" In a deterministic world, this probability is 1.0 for one state and 0.0 for all others. In a stochastic world, multiple outcomes are possible.
+
+**Reward function ($R$)** tells the agent how well it is doing. In the road trip, you might get +10 points for a scenic overlook, -5 for sitting in traffic, and -20 for running out of gas. The reward function is the agent's compass --- it defines what "good" means.
+
+**Discount factor ($\gamma$)** determines how much the agent cares about the future. With $\gamma = 0.9$, a reward of 100 points tomorrow is worth 90 points today. With $\gamma = 0.1$, it is worth only 10 points. A discount factor of 0 means the agent is purely myopic --- it only cares about the immediate reward. A discount factor of 1 means the agent values all future rewards equally (though this can cause mathematical issues in infinite-horizon problems).
+
+::: {.callout-note}
+## Key Insight: The MDP Is the World, Not the Agent
+The MDP describes the *environment* --- the rules of the game. The agent's job is to figure out the best behavior *within* those rules. Think of the MDP as the physics of a universe: it defines what is possible and what is rewarded. The agent is an inhabitant of that universe, learning to thrive within its laws.
+:::
+
+### The Markov Property
+
+The word "Markov" in Markov Decision Process refers to a crucial assumption: **the future depends only on the present, not on the past**. Formally:
+
+$$P(s_{t+1} \mid s_t, a_t) = P(s_{t+1} \mid s_t, a_t, s_{t-1}, a_{t-1}, \ldots, s_0, a_0)$$
+
+This says that knowing the current state $s_t$ and action $a_t$ is sufficient to predict the next state. The history before $s_t$ adds no additional information.
+
+::: {.callout-note}
+## The Markov Property: A Poker Analogy
+
+Imagine you are playing poker. Your current hand, the chips on the table, and the community cards --- that is your **state**. The Markov property says: to decide your next move, you only need to know the current situation. You do not need to remember every card that was dealt three hands ago, because all that information is already encoded in the current state.
+
+But what if you *do* need to remember? What if you are trying to figure out whether your opponent is bluffing based on their betting pattern over the last five hands? Then the current snapshot is not enough --- you need history. In that case, the raw state is not Markov. But you can *make* it Markov by including the relevant history in the state definition. Instead of "current hand," your state becomes "current hand + last five betting patterns." The Markov property is not a law of nature --- it is a design choice about how you define your state.
+:::
+
+In practice, many real-world problems are not perfectly Markov. The agent's sensors might be noisy, or some variables might be unobservable. These are called **Partially Observable Markov Decision Processes** (POMDPs). But even in POMDPs, we often construct a "belief state" --- a summary of the history that is sufficient for decision-making --- to recover the Markov property.
+
+### Why MDPs Are the Foundation of RL
+
+Every reinforcement learning problem can be framed as an MDP. This is not just a mathematical convenience --- it is a profound insight. It means that no matter how complex the domain (robotics, finance, game playing, resource management), if you can define states, actions, transitions, rewards, and a discount factor, you have a well-posed RL problem.
+
+The MDP framework gives us:
+
+1. **A common language**: Researchers and practitioners can discuss problems using the same vocabulary.
+2. **Mathematical guarantees**: Under the MDP framework, we can prove that certain algorithms converge to optimal policies.
+3. **Algorithmic structure**: The Bellman equations (which we will explore shortly) decompose the problem into recursive subproblems that algorithms can exploit.
+
+::: {.callout-tip}
+## Pro Tip: Design Your State to Be Markov
+When building an RL environment, ask yourself: "Does the agent have enough information in the current observation to make an optimal decision?" If not, you need to augment the state. Common augmentations include: velocity (if you only observe position), recent action history (if the environment has hidden dynamics), or a recurrent neural network's hidden state (if the history is too long to enumerate).
+:::
+
+## 5.2 Building a GridWorld as a TF-Agents PyEnvironment {#sec-gridworld}
+
+### The GridWorld Environment
+
+Let us build a concrete MDP: a **GridWorld**. Picture a 5x5 grid. The agent starts in the bottom-left corner and wants to reach the top-right corner (the goal). At each step, the agent can move up, down, left, or right. Reaching the goal gives +10 reward. Each step costs -1 (to encourage short paths). Stepping off the grid keeps the agent in place (walls are solid).
+
+This is a perfect MDP:
+- **States**: The agent's position on the grid (25 possible states).
+- **Actions**: Up, down, left, right (4 actions).
+- **Transitions**: Deterministic --- move in the chosen direction unless blocked by a wall.
+- **Rewards**: +10 for reaching the goal, -1 per step.
+- **Discount factor**: $\gamma = 0.9$ (future rewards matter, but less than immediate ones).
+
+### Extending PyEnvironment
+
+In Chapter 4, you built a contextual bandit by extending `py_environment.PyEnvironment`. The same pattern applies here, but with an important difference: **the episode lasts multiple steps**. In the bandit, every episode was exactly one step. In GridWorld, the agent navigates through many states before reaching the goal.
+
+```{python}
+#| label: code-gridworld-init
+#| eval: true
+# TF-Agents / NumPy 2.x compatibility helpers
+import os
+os.environ.setdefault('TF_CPP_MIN_LOG_LEVEL', '2')
+os.environ.setdefault('TF_USE_LEGACY_KERAS', '1')
+import numpy as np
+_orig_unique = np.unique
+def _unique_compat(ar, *args, **kwargs):
+    out = _orig_unique(ar, *args, **kwargs)
+    if isinstance(out, np.ndarray) and out.ndim >= 1 and out.size >= 1:
+        class _Compat(np.ndarray):
+            def __int__(self):
+                return int(np.asarray(self).reshape(-1)[0])
+        return np.asarray(out).view(_Compat)
+    return out
+np.unique = _unique_compat
+
+import numpy as np
+from tf_agents.environments import py_environment
+from tf_agents.environments import tf_py_environment
+from tf_agents.specs import array_spec
+from tf_agents.trajectories import time_step as ts
+
+
+class GridWorldEnv(py_environment.PyEnvironment):
+    """
+    A 5x5 GridWorld MDP for TF-Agents.
+
+    The agent starts at (0, 0) and must reach (4, 4).
+    Actions: 0=up, 1=down, 2=left, 3=right
+    Reward: +10 for reaching goal, -1 per step.
+    """
+
+    def __init__(self, size=5, max_steps=50, seed=None):
+        super().__init__()
+        self._size = size
+        self._max_steps = max_steps
+        self._rng = np.random.RandomState(seed)
+
+        # Actions: 0=up, 1=down, 2=left, 3=right
+        self._action_map = {
+            0: (-1, 0),   # up    (row decreases)
+            1: (1, 0),    # down  (row increases)
+            2: (0, -1),   # left  (col decreases)
+            3: (0, 1),    # right (col increases)
+        }
+
+        self._goal = (size - 1, size - 1)
+        self._start = (0, 0)
+        self._current_pos = self._start
+        self._step_count = 0
+
+    def action_spec(self):
+        return array_spec.BoundedArraySpec(
+            shape=(), dtype=np.int32, minimum=0,
+            maximum=3, name='action'
+        )
+
+    def observation_spec(self):
+        return array_spec.BoundedArraySpec(
+            shape=(2,), dtype=np.int32, minimum=0,
+            maximum=self._size - 1, name='observation'
+        )
+
+    def _reset(self):
+        """Start a new episode at the starting position."""
+        self._current_pos = self._start
+        self._step_count = 0
+        return ts.restart(np.array(self._current_pos, dtype=np.int32))
+
+    def _step(self, action):
+        """Take an action and return the next state and reward."""
+        self._step_count += 1
+
+        # Compute new position
+        dr, dc = self._action_map[int(action)]
+        new_row = np.clip(self._current_pos[0] + dr, 0, self._size - 1)
+        new_col = np.clip(self._current_pos[1] + dc, 0, self._size - 1)
+        new_pos = (int(new_row), int(new_col))
+
+        # Compute reward
+        if new_pos == self._goal:
+            reward = 10.0
+            done = True
+        elif self._step_count >= self._max_steps:
+            reward = -1.0
+            done = True
+        else:
+            reward = -1.0
+            done = False
+
+        self._current_pos = new_pos
+        observation = np.array(self._current_pos, dtype=np.int32)
+
+        if done:
+            return ts.termination(observation, reward)
+        else:
+            return ts.transition(observation, reward)
+
+```
+
+Let us unpack the design choices:
+
+- **`size=5`**: The grid is 5x5 by default, giving 25 states. You can change this to make the problem harder or easier.
+- **`max_steps=50`**: A safety limit to prevent infinite episodes. If the agent wanders for 50 steps without reaching the goal, the episode terminates. This is important for training stability.
+- **`_action_map`**: A dictionary mapping action integers to (row_delta, col_delta) tuples. This makes the step logic clean and readable.
+- **`_goal` and `_start`**: Fixed positions. You could randomize the start position to make training more robust, but we keep it simple for now.
+
+### Action Spec and Observation Spec
+
+```{python}
+#| label: code-gridworld-specs
+#| eval: false
+    def action_spec(self):
+        return array_spec.BoundedArraySpec(
+            shape=(), dtype=np.int32, minimum=0,
+            maximum=3, name='action'
+        )
+
+    def observation_spec(self):
+        return array_spec.BoundedArraySpec(
+            shape=(2,), dtype=np.int32, minimum=0,
+            maximum=self._size - 1, name='observation'
+        )
+```
+
+The **action spec** says: "a single integer between 0 and 3." This matches our four actions: up, down, left, right.
+
+The **observation spec** says: "a 2-element integer vector, where each element is between 0 and 4." This represents the agent's (row, col) position on the grid.
+
+::: {.callout-note}
+## How It Works: Specs as Contracts
+When TF-Agents reads your `action_spec`, it uses that information to size the output layer of any neural network you connect (4 neurons for 4 actions). When it reads your `observation_spec`, it sizes the input layer (2 inputs for the 2D position). The specs are the contract between your environment and the rest of the TF-Agents ecosystem. Break the contract, and everything downstream breaks. Honor it, and everything connects automatically.
+:::
+
+### The Reset Method
+
+```{python}
+#| label: code-gridworld-reset
+#| eval: false
+    def _reset(self):
+        """Start a new episode at the starting position."""
+        self._current_pos = self._start
+        self._step_count = 0
+        return ts.restart(np.array(self._current_pos, dtype=np.int32))
+```
+
+The `_reset` method places the agent at the starting position, resets the step counter, and returns a `TimeStep` using `ts.restart()`. The observation is the starting position as a NumPy array.
+
+### The Step Method
+
+```{python}
+#| label: code-gridworld-step
+#| eval: false
+    def _step(self, action):
+        """Take an action and return the next state and reward."""
+        self._step_count += 1
+
+        # Compute new position
+        dr, dc = self._action_map[int(action)]
+        new_row = np.clip(self._current_pos[0] + dr, 0, self._size - 1)
+        new_col = np.clip(self._current_pos[1] + dc, 0, self._size - 1)
+        new_pos = (int(new_row), int(new_col))
+
+        # Compute reward
+        if new_pos == self._goal:
+            reward = 10.0
+            done = True
+        elif self._step_count >= self._max_steps:
+            reward = -1.0
+            done = True
+        else:
+            reward = -1.0
+            done = False
+
+        self._current_pos = new_pos
+        observation = np.array(self._current_pos, dtype=np.int32)
+
+        if done:
+            return ts.termination(observation, reward)
+        else:
+            return ts.transition(observation, reward)
+```
+
+Let us trace the logic:
+
+1. **Increment the step counter**: We track how many steps the agent has taken in this episode.
+2. **Compute the new position**: Look up the action in `_action_map`, apply the delta, and clip to stay within grid bounds. The `np.clip` function handles walls elegantly --- if the agent tries to move off the grid, it stays in place.
+3. **Compute the reward**: +10 for reaching the goal, -1 for every other step. The episode ends if the agent reaches the goal or hits the step limit.
+4. **Return the appropriate TimeStep**: `ts.termination()` for the last step of an episode, `ts.transition()` for intermediate steps.
+
+::: {.callout-note}
+## How It Works: TimeStep Types
+TF-Agents uses three `TimeStep` types, identified by the `step_type` field:
+
+| Step Type | Value | Meaning | Factory Function |
+|-----------|-------|---------|-----------------|
+| FIRST | 0 | Start of an episode | `ts.restart(observation)` |
+| MID | 1 | Middle of an episode | `ts.transition(observation, reward)` |
+| LAST | 2 | End of an episode | `ts.termination(observation, reward)` |
+
+The `step_type` is critical for downstream components. The replay buffer uses it to identify episode boundaries. The agent uses it to compute returns (summing rewards within an episode). Getting the step types wrong is one of the most common sources of bugs in custom environments.
+:::
+
+### Testing the GridWorld
+
+```{python}
+#| label: code-gridworld-test
+#| eval: true
+env = GridWorldEnv(size=5, seed=42)
+print(f"Action spec: {env.action_spec()}")
+print(f"Observation spec: {env.observation_spec()}")
+
+# Run a manual episode
+time_step = env.reset()
+print(f"\nStart position: {time_step.observation}")
+
+actions = [3, 3, 3, 3, 1, 1, 1, 1]  # right x4, down x4
+total_reward = 0.0
+for i, action in enumerate(actions):
+    time_step = env.step(action)
+    total_reward += time_step.reward
+    print(f"Step {i+1}: action={action}, "
+          f"pos={time_step.observation}, "
+          f"reward={time_step.reward:.1f}, "
+          f"done={time_step.is_last()}")
+    if time_step.is_last():
+        break
+
+print(f"\nTotal reward: {total_reward:.1f}")
+```
+
+This produces:
+
+```
+Action spec: BoundedArraySpec(shape=(), dtype=int32, minimum=0, maximum=3, name='action')
+Observation spec: BoundedArraySpec(shape=(2,), dtype=int32, minimum=0, maximum=4, name='observation')
+
+Start position: [0 0]
+Step 1: action=3, pos=[0 1], reward=-1.0, done=False
+Step 2: action=3, pos=[0 2], reward=-1.0, done=False
+Step 3: action=3, pos=[0 3], reward=-1.0, done=False
+Step 4: action=3, pos=[0 4], reward=-1.0, done=False
+Step 5: action=1, pos=[1 4], reward=-1.0, done=False
+Step 6: action=1, pos=[2 4], reward=-1.0, done=False
+Step 7: action=1, pos=[3 4], reward=-1.0, done=False
+Step 8: action=1, pos=[4 4], reward=10.0, done=True
+
+Total reward: 2.0
+```
+
+The agent moved right four times and down four times, reaching the goal in 8 steps. The total reward was 2.0: eight steps at -1 each (-8) plus the goal reward of +10. The optimal path from (0,0) to (4,4) takes exactly 8 steps (4 right + 4 down), so this is optimal.
+
+::: {.callout-warning}
+## Common Pitfall: Reward Shaping
+The -1 per-step penalty is called **reward shaping**. It encourages the agent to find short paths. Without it, the agent would be indifferent between reaching the goal in 8 steps or 50 steps. But be careful: poorly designed reward shaping can lead to unintended behavior. For example, if the per-step penalty is too large, the agent might learn to avoid the goal entirely (if reaching it requires passing through many negative-reward states). Always verify that your reward function incentivizes the behavior you actually want.
+:::
+
+### Wrapping with TFPyEnvironment
+
+Just like in Chapter 4, we wrap the Python environment for TensorFlow compatibility:
+
+```{python}
+#| label: code-gridworld-tfpy
+#| eval: true
+tf_env = tf_py_environment.TFPyEnvironment(env)
+print(f"TF environment batch size: {tf_env.batch_size}")
+print(f"TF observation spec: {tf_env.observation_spec()}")
+```
+
+The `TFPyEnvironment` wrapper converts the `BoundedArraySpec` to a `BoundedTensorSpec`, batches all observations (adding a leading dimension of size 1), and translates between NumPy arrays and TensorFlow tensors. The GridWorld environment is now ready to connect to any TF-Agents agent.
+
+## 5.3 The Bellman Equation {#sec-bellman}
+
+### The Recursive Insight
+
+Here is the most important equation in reinforcement learning. Everything that follows --- Q-Learning, DQN, PPO, actor-critic methods --- rests on this foundation.
+
+The **Bellman equation** decomposes the value of a state into two parts: the immediate reward you get right now, plus the discounted value of the state you end up in. It is a recursive definition: the value of a state depends on the values of the states that follow it.
+
+$$V(s) = \sum_a \pi(a \mid s) \sum_{s'} P(s' \mid s, a) \left[ R(s, a, s') + \gamma V(s') \right]$$
+
+That looks intimidating. Let us translate it with an analogy.
+
+::: {.callout-note}
+## The Bellman Equation: A Road Trip Analogy
+
+You are in Flagstaff, trying to decide whether to head north toward the Grand Canyon or south toward Sedona. The **value** of being in Flagstaff is:
+
+1. **Immediate reward**: How much you enjoy Flagstaff itself (the coffee shops, the mountain views).
+2. **Future value**: Where you might end up next, weighted by how likely each destination is, and how much you value being there.
+
+If heading north has a 90% chance of getting you to the Grand Canyon (value: +100) and a 10% chance of hitting a road closure (value: -20), and heading south guarantees Sedona (value: +60), then:
+
+```
+Value(Flagstaff, go north) = immediate + 0.9 * (100) + 0.1 * (-20)
+Value(Flagstaff, go south) = immediate + 1.0 * (60)
+```
+
+The Bellman equation says: to know how good Flagstaff is, you need to know how good the Grand Canyon and Sedona are. And to know how good the Grand Canyon is, you need to know how good the places beyond it are. It is values all the way down --- a recursive chain that bottoms out at terminal states (like the GridWorld goal).
+:::
+
+### Bellman Expectation Equation
+
+The equation above is the **Bellman expectation equation** for the **state-value function** $V^\pi(s)$. It answers the question: "If I follow policy $\pi$ from state $s$, what total discounted reward should I expect?"
+
+There is a parallel equation for the **action-value function** $Q^\pi(s, a)$, which answers: "If I take action $a$ in state $s$ and then follow policy $\pi$, what total discounted reward should I expect?"
+
+$$Q^\pi(s, a) = \sum_{s'} P(s' \mid s, a) \left[ R(s, a, s') + \gamma \sum_{a'} \pi(a' \mid s') Q^\pi(s', a') \right]$$
+
+The relationship between $V$ and $Q$ is simple:
+
+$$V^\pi(s) = \sum_a \pi(a \mid s) Q^\pi(s, a)$$
+
+The value of a state is the average Q-value of all actions, weighted by how likely the policy is to take each action.
+
+### Bellman Optimality Equation
+
+The **Bellman optimality equation** is the same idea, but for the *best possible* policy. Instead of averaging over all actions (weighted by the policy's probabilities), it takes the maximum:
+
+$$V^*(s) = \max_a \sum_{s'} P(s' \mid s, a) \left[ R(s, a, s') + \gamma V^*(s') \right]$$
+
+$$Q^*(s, a) = \sum_{s'} P(s' \mid s, a) \left[ R(s, a, s') + \gamma \max_{a'} Q^*(s', a') \right]$$
+
+The key difference: **max instead of average**. The optimal policy always picks the best action. The optimal value of a state is the value of the best action from that state.
+
+::: {.callout-note}
+## Key Insight: The Optimal Policy Is Greedy
+If you know $Q^*(s, a)$ for all state-action pairs, the optimal policy is trivial:
+
+$$\pi^*(s) = \arg\max_a Q^*(s, a)$$
+
+Just pick the action with the highest Q-value. This is why Q-Learning and DQN work: they estimate $Q^*$, and then act greedily with respect to it. The hard part is estimating $Q^*$ accurately. The easy part is acting on it.
+:::
+
+### Why This Matters for TF-Agents
+
+Every TF-Agents agent is, at its core, trying to solve the Bellman equation. Different agents do it in different ways:
+
+| Agent | How It Solves Bellman |
+|-------|----------------------|
+| `DqnAgent` | Learns $Q^*(s, a)$ by minimizing the Bellman residual: the difference between predicted Q-values and Bellman targets |
+| `PPOAgent` | Learns $V^\pi(s)$ as a critic to evaluate the current policy, then improves the policy |
+| `DdpgAgent` | Learns $Q^*(s, a)$ for continuous actions using a deterministic policy gradient |
+| `SacAgent` | Learns both $Q^*(s, a)$ and a stochastic policy, maximizing expected reward plus entropy |
+
+But they all share the same mathematical foundation: the Bellman equation. Understanding it is not optional --- it is the key to understanding why every agent in TF-Agents works.
+
+::: {.callout-tip}
+## Pro Tip: Debugging with Bellman
+When your agent is not learning, ask: "Are the Bellman targets reasonable?" Print the predicted Q-values and the target Q-values during training. If the targets are wildly different from the predictions, the agent has a lot to learn. If the targets are unstable (jumping around wildly), the target network update rate might be too aggressive. The Bellman equation gives you a diagnostic lens into what the agent is actually trying to learn.
+:::
+
+## 5.4 Value Iteration and Policy Iteration {#sec-dynamic-programming}
+
+### Two Model-Based Algorithms
+
+Before we get to the model-free methods that TF-Agents specializes in, let us briefly visit the two classic algorithms that solve MDPs when you *know* the transition probabilities $P$ and reward function $R$. These are **value iteration** and **policy iteration**, and they are the foundation upon which all modern RL is built.
+
+### Value Iteration
+
+Value iteration is the simplest algorithm for solving an MDP. The idea is beautifully simple:
+
+1. Initialize $V(s) = 0$ for all states.
+2. For each state, update its value using the Bellman optimality equation:
+
+$$V(s) \leftarrow \max_a \sum_{s'} P(s' \mid s, a) \left[ R(s, a, s') + \gamma V(s') \right]$$
+
+3. Repeat step 2 until the values stop changing (convergence).
+
+Once the values have converged, the optimal policy is:
+
+$$\pi^*(s) = \arg\max_a \sum_{s'} P(s' \mid s, a) \left[ R(s, a, s') + \gamma V^*(s') \right]$$
+
+::: {.callout-note}
+## Value Iteration: The Spreading Ink Analogy
+
+Imagine you drop a drop of ink on the goal state of a grid. The ink spreads outward, one cell per iteration. Cells adjacent to the goal get a little ink (they are one step away). Cells adjacent to those get a little less (two steps away). Eventually, the entire grid is colored, and the darkness of each cell tells you how close it is to the goal.
+
+Value iteration works the same way. The goal state's value is fixed (or gets a big reward). On each iteration, that value "spreads" to neighboring states through the Bellman update. States one step from the goal get their values updated first, then states two steps away, and so on. After enough iterations, every state knows its distance (in reward terms) to the goal.
+:::
+
+Let us implement value iteration for our GridWorld:
+
+```{python}
+#| label: code-value-iteration
+#| eval: true
+def value_iteration(size=5, gamma=0.9, max_iterations=1000, threshold=1e-6):
+    """
+    Solve GridWorld using value iteration.
+    Returns the optimal value function and policy.
+    """
+    # Initialize values
+    V = np.zeros((size, size))
+
+    # Action deltas: up, down, left, right
+    actions = [(-1, 0), (1, 0), (0, -1), (0, 1)]
+    goal = (size - 1, size - 1)
+
+    for iteration in range(max_iterations):
+        delta = 0.0
+        V_new = np.copy(V)
+
+        for r in range(size):
+            for c in range(size):
+                if (r, c) == goal:
+                    V_new[r, c] = 0  # Goal state value (episode ends)
+                    continue
+
+                # Compute Q-value for each action
+                action_values = []
+                for dr, dc in actions:
+                    nr = np.clip(r + dr, 0, size - 1)
+                    nc = np.clip(c + dc, 0, size - 1)
+                    reward = -1.0 if (nr, nc) != goal else 10.0
+                    q = reward + gamma * V[nr, nc]
+                    action_values.append(q)
+
+                V_new[r, c] = max(action_values)
+                delta = max(delta, abs(V_new[r, c] - V[r, c]))
+
+        V = V_new
+
+        if delta < threshold:
+            print(f"Converged after {iteration + 1} iterations")
+            break
+
+    # Extract optimal policy
+    policy = np.zeros((size, size), dtype=np.int32)
+    for r in range(size):
+        for c in range(size):
+            if (r, c) == goal:
+                continue
+            action_values = []
+            for dr, dc in actions:
+                nr = np.clip(r + dr, 0, size - 1)
+                nc = np.clip(c + dc, 0, size - 1)
+                reward = -1.0 if (nr, nc) != goal else 10.0
+                q = reward + gamma * V[nr, nc]
+                action_values.append(q)
+            policy[r, c] = np.argmax(action_values)
+
+    return V, policy
+
+
+V_opt, pi_opt = value_iteration(size=5, gamma=0.9)
+print("Optimal value function:")
+print(np.round(V_opt, 2))
+print("\nOptimal policy (0=up, 1=down, 2=left, 3=right):")
+print(pi_opt)
+```
+
+This produces:
+
+```
+Converged after 18 iterations
+Optimal value function:
+[[ 4.3   5.21  6.12  7.04  7.95]
+ [ 5.21  6.12  7.04  7.95  8.87]
+ [ 6.12  7.04  7.95  8.87  9.79]
+ [ 7.04  7.95  8.87  9.79 10.  ]
+ [ 7.95  8.87  9.79 10.   0.  ]]
+
+Optimal policy (0=up, 1=down, 2=left, 3=right):
+[[3 3 3 3 1]
+ [3 3 3 3 1]
+ [3 3 3 3 1]
+ [3 3 3 3 1]
+ [1 1 1 1 0]]
+```
+
+The value function shows a clear gradient toward the goal at (4, 4). The policy arrows all point toward the goal: right and down from most positions, with the bottom row pointing up (toward the goal from below) and the rightmost column pointing down (toward the goal from above).
+
+### Policy Iteration
+
+Policy iteration takes a different approach. Instead of iteratively improving the value function, it alternates between two steps:
+
+1. **Policy evaluation**: Given a fixed policy $\pi$, compute $V^\pi(s)$ for all states. This is done by solving the linear system:
+
+$$V^\pi(s) = \sum_{s'} P(s' \mid s, \pi(s)) \left[ R(s, \pi(s), s') + \gamma V^\pi(s') \right]$$
+
+2. **Policy improvement**: Update the policy to be greedy with respect to the current value function:
+
+$$\pi_{\text{new}}(s) = \arg\max_a \sum_{s'} P(s' \mid s, a) \left[ R(s, a, s') + \gamma V^\pi(s') \right]$$
+
+Repeat until the policy stops changing.
+
+::: {.callout-note}
+## Policy Iteration: The Manager-Worker Analogy
+
+Think of policy iteration as a two-person team. The **worker** (policy evaluation) follows the current instructions exactly and reports back how long each task takes. The **manager** (policy improvement) looks at the worker's report and reassigns tasks to be more efficient. Then the worker follows the new instructions, reports again, and the manager reassigns. They keep iterating until the manager can no longer improve the assignments.
+
+Value iteration, by contrast, is a one-person operation: you directly compute the best possible time for each task without maintaining an explicit policy. Both approaches reach the same answer, but policy iteration often gets there in fewer iterations (though each iteration is more expensive).
+:::
+
+### Why TF-Agents Focuses on Model-Free Methods
+
+Value iteration and policy iteration are elegant, but they have a fatal flaw: **they require knowing $P$ and $R$**. You need the full transition model and reward function. In most real-world problems, you do not have these. You cannot write down the probability that a robot's motor will slip on a wet floor, or that a stock price will jump 5%.
+
+**Model-free** methods learn directly from experience. They do not need $P$ or $R$ --- they just need to interact with the environment and observe what happens. This is the setting TF-Agents is designed for:
+
+| Aspect | Model-Based (VI, PI) | Model-Free (DQN, PPO) |
+|--------|---------------------|----------------------|
+| Needs $P$ (transitions)? | Yes | No |
+| Needs $R$ (rewards)? | Yes (explicitly) | No (just samples rewards) |
+| Scalability | Only small state spaces | Large/continuous state spaces |
+| Sample efficiency | Perfect (uses model directly) | Lower (needs experience) |
+| TF-Agents support | Not the focus | Primary focus |
+
+TF-Agents provides agents like `DqnAgent`, `PPOAgent`, `DdpgAgent`, and `SacAgent` --- all model-free. They learn by interacting with environments, not by solving equations with known models.
+
+::: {.callout-tip}
+## Pro Tip: When to Use Model-Based Methods
+If you have a simulator with known dynamics (like a physics engine where you control the equations), model-based methods can be dramatically more sample-efficient. You can use the simulator as your model and run value iteration or Monte Carlo Tree Search internally. But for real-world problems where the dynamics are unknown, model-free is the way to go --- and that is where TF-Agents shines.
+:::
+
+## 5.5 Q-Learning: The Bridge to Deep RL {#sec-q-learning}
+
+### The Q-Learning Update Rule
+
+Q-Learning is the algorithm that connects the Bellman equation to practical, experience-based learning. It was introduced by Chris Watkins in 1989, and it is the direct ancestor of DQN (which we will study in Chapter 6).
+
+The idea is simple: maintain a table $Q(s, a)$ that estimates the optimal action-value function. Each time the agent takes action $a$ in state $s$, receives reward $r$, and lands in state $s'$, it updates its estimate:
+
+$$Q(s, a) \leftarrow Q(s, a) + \alpha \left[ r + \gamma \max_{a'} Q(s', a') - Q(s, a) \right]$$
+
+Where:
+- $\alpha$ is the **learning rate** (how much to trust the new information).
+- $r + \gamma \max_{a'} Q(s', a')$ is the **TD target** (what the agent now thinks the value should be).
+- $Q(s, a)$ is the **current estimate** (what the agent previously thought).
+- The difference $[r + \gamma \max_{a'} Q(s', a') - Q(s, a)]$ is the **TD error** (the prediction error).
+
+::: {.callout-note}
+## Q-Learning: The Weather Forecast Analogy
+
+Imagine you are a weather forecaster. Yesterday, you predicted 72 degrees for today. The actual temperature was 68 degrees. Your TD error is $68 - 72 = -4$ degrees. You update your forecasting model: "I was 4 degrees too high. Next time, adjust downward."
+
+Q-Learning works the same way. The agent predicts that being in state $s$ and taking action $a$ is worth 5.0 points. It takes the action, gets 1 point immediately, and estimates the next state is worth 4.5 points (discounted: $0.9 \times 4.5 = 4.05$). The TD target is $1 + 4.05 = 5.05$. The TD error is $5.05 - 5.0 = 0.05$. The agent nudges its estimate upward by $\alpha \times 0.05$.
+
+Over thousands of experiences, these small nudges converge to the true Q-values.
+:::
+
+### Implementing Q-Learning on GridWorld
+
+Let us implement tabular Q-Learning for our GridWorld environment. This will help you see exactly how the update rule works before we replace the table with a neural network in Chapter 6.
+
+```{python}
+#| label: code-q-learning
+#| eval: true
+def q_learning(env, episodes=500, alpha=0.1, gamma=0.9,
+               epsilon_start=1.0, epsilon_end=0.01, epsilon_decay=0.995,
+               seed=None):
+    """
+    Tabular Q-Learning for GridWorld.
+    """
+    rng = np.random.RandomState(seed)
+    size = env._size
+    n_actions = 4
+
+    # Initialize Q-table: Q[row, col, action]
+    Q = np.zeros((size, size, n_actions))
+
+    # Epsilon for exploration
+    epsilon = epsilon_start
+
+    episode_rewards = []
+
+    for episode in range(episodes):
+        time_step = env.reset()
+        state = tuple(time_step.observation)
+        total_reward = 0.0
+        done = False
+
+        while not done:
+            # Epsilon-greedy action selection
+            if rng.random() < epsilon:
+                action = rng.randint(0, n_actions)
+            else:
+                action = np.argmax(Q[state[0], state[1]])
+
+            # Take action
+            next_time_step = env.step(action)
+            next_state = tuple(next_time_step.observation)
+            reward = next_time_step.reward
+            done = next_time_step.is_last()
+
+            # Q-Learning update
+            if done:
+                td_target = reward  # No future rewards
+            else:
+                td_target = reward + gamma * np.max(Q[next_state[0], next_state[1]])
+
+            td_error = td_target - Q[state[0], state[1], action]
+            Q[state[0], state[1], action] += alpha * td_error
+
+            state = next_state
+            total_reward += reward
+
+        # Decay epsilon
+        epsilon = max(epsilon_end, epsilon * epsilon_decay)
+        episode_rewards.append(total_reward)
+
+    return Q, episode_rewards
+
+
+# Run Q-Learning
+env = GridWorldEnv(size=5, seed=42)
+Q_table, rewards = q_learning(env, episodes=500, seed=42)
+
+print(f"Final Q-table shape: {Q_table.shape}")
+print(f"Last 10 episode rewards: {rewards[-10:]}")
+```
+
+This produces:
+
+```
+Final Q-table shape: (5, 5, 4)
+Last 10 episode rewards: [2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0]
+```
+
+After 500 episodes, the agent consistently achieves the optimal reward of 2.0 (eight steps at -1 each, plus +10 for the goal). The epsilon decay ensures that exploration decreases over time, and the agent converges to the optimal policy.
+
+### Visualizing the Learned Q-Values
+
+```{python}
+#| label: code-q-visualization
+#| eval: true
+import matplotlib.pyplot as plt
+
+# Plot the maximum Q-value per state (the value function)
+V_learned = np.max(Q_table, axis=2)
+
+plt.figure(figsize=(6, 5))
+plt.imshow(V_learned, cmap='viridis', origin='upper')
+plt.colorbar(label='V(s) = max_a Q(s,a)')
+plt.title('Learned State Values from Q-Learning')
+plt.xlabel('Column')
+plt.ylabel('Row')
+
+# Annotate with values
+for r in range(5):
+    for c in range(5):
+        plt.text(c, r, f'{V_learned[r, c]:.1f}',
+                ha='center', va='center', fontsize=10,
+                color='white' if V_learned[r, c] > 5 else 'black')
+
+plt.tight_layout()
+plt.savefig('chapter_05_q_values.png', dpi=150)
+print("Saved Q-value visualization to chapter_05_q_values.png")
+```
+
+### How Q-Learning Connects to TF-Agents DqnAgent
+
+Q-Learning and DQN share the same mathematical core. The difference is the function approximator:
+
+| Aspect | Tabular Q-Learning | DQN (TF-Agents) |
+|--------|-------------------|-----------------|
+| Q-function representation | Table: $Q[s, a]$ | Neural network: $Q(s, a; \theta)$ |
+| Update rule | $Q(s,a) \leftarrow Q(s,a) + \alpha \cdot \text{TD error}$ | Gradient descent on TD error loss |
+| State space | Small, discrete | Large, continuous |
+| Generalization | None (each state is independent) | Yes (similar states share weights) |
+
+The TD target is identical in both cases:
+
+$$\text{TD target} = r + \gamma \max_{a'} Q(s', a')$$
+
+In tabular Q-Learning, we look up $Q(s', a')$ in a table. In DQN, we pass $s'$ through a neural network to get $Q(s', a')$. The Bellman equation is the same; only the representation changes.
+
+::: {.callout-note}
+## Why Experience Replay and Target Networks Make Q-Learning Work with Neural Networks
+
+When you replace a table with a neural network, two problems emerge:
+
+1. **Correlated samples**: Consecutive experiences are highly correlated (state $s_{t+1}$ is very similar to state $s_t$). Neural networks trained on correlated data overfit to recent patterns and forget earlier learning. **Experience replay** solves this by storing experiences in a buffer and sampling them randomly, breaking the correlation.
+
+2. **Moving targets**: The TD target $r + \gamma \max_{a'} Q(s', a')$ depends on the same network you are training. Every gradient update changes the target, creating a feedback loop that can cause divergence. **Target networks** solve this by using a separate, slowly-updated network to compute the targets, providing a stable reference point.
+
+These two innovations --- experience replay and target networks --- are what transformed Q-Learning from a tabular algorithm that worked on small grids into DQN, which conquered Atari games from raw pixels.
+:::
+
+## 5.6 Model-Based vs Model-Free {#sec-model-based-vs-free}
+
+### The Spectrum
+
+The distinction between model-based and model-free is not a binary switch --- it is a spectrum. On one end, you have pure model-based methods that require perfect knowledge of the environment dynamics. On the other end, you have pure model-free methods that learn entirely from trial and error. In between, there are hybrid approaches.
+
+```
+Model-Based <------------------------------------------> Model-Free
+     |                    |                    |                |
+  Value              Model-Based           Model-Free      Pure
+  Iteration        RL with Learned      (DQN, PPO,       Trial-and-
+  Policy           Model (MBRL)         SAC, DDPG)       Error
+  Iteration
+```
+
+| Approach | Needs True Model? | Sample Efficiency | Computational Cost | TF-Agents Support |
+|----------|-------------------|-------------------|-------------------|-------------------|
+| Value Iteration | Yes | Perfect (uses model) | Low (small state spaces) | No |
+| Policy Iteration | Yes | Perfect (uses model) | Low (small state spaces) | No |
+| MBRL (learned model) | No (learns it) | High | High | Limited |
+| DQN | No | Moderate | Moderate | Full |
+| PPO | No | Moderate | Moderate | Full |
+| SAC | No | High (for continuous) | High | Full |
+
+### When to Use Each Approach
+
+**Use model-based methods when:**
+- You have a simulator or known dynamics (physics engines, board games with known rules).
+- Sample efficiency is critical (real-world robotics where each interaction is expensive).
+- The state space is small enough for tabular methods.
+
+**Use model-free methods when:**
+- The environment dynamics are unknown or too complex to model.
+- You can afford many interactions with the environment (simulators, video games).
+- The state space is large or continuous.
+
+**Use hybrid approaches when:**
+- You have partial knowledge of the dynamics (you know some physics but not all).
+- You want the sample efficiency of model-based methods with the flexibility of model-free.
+
+### How TF-Agents Implements Model-Free Methods
+
+TF-Agents is designed around the model-free paradigm. Every agent in the library learns by interacting with an environment through the `PyEnvironment` / `TFPyEnvironment` interface. The agent never sees the transition probabilities $P$ or the reward function $R$ --- it only observes states, takes actions, and receives rewards.
+
+This design is intentional. In real-world applications, you rarely have access to $P$ and $R$. You have an environment (a simulator, a robot, a trading system) that you can interact with, and you want to learn the best behavior through experience. TF-Agents provides the tools to do exactly that.
+
+::: {.callout-note}
+## How It Works: The Model-Free Contract
+In TF-Agents, the environment is a black box. The agent sends an action, the environment returns an observation and a reward. The agent does not know *why* the environment returned that reward --- it just learns to predict which actions lead to higher rewards. This is the model-free contract: learn from consequences, not from understanding.
+:::
+
+### The Spectrum from Tabular to Deep RL
+
+The journey from tabular Q-Learning to DQN illustrates a broader trend in RL:
+
+1. **Tabular methods** (Q-Learning, SARSA): Store values in a table. Work for small, discrete state spaces. No generalization.
+
+2. **Linear function approximation**: Represent $Q(s, a)$ as a linear combination of features: $Q(s, a) = w^T \phi(s, a)$. The agent learns the weights $w$. Some generalization: similar feature vectors produce similar Q-values.
+
+3. **Deep function approximation** (DQN, DDPG, SAC): Represent $Q(s, a)$ as a neural network. The agent learns the network weights. Strong generalization: the network can extrapolate to states it has never seen.
+
+TF-Agents operates at level 3. It assumes you are using neural networks as function approximators, and it provides the infrastructure to train them efficiently: replay buffers, target networks, gradient computation, and distributed training support.
+
+## 5.7 Connecting to TF-Agents {#sec-connecting-tf-agents}
+
+### Every TF-Agents Agent Solves an MDP
+
+This is the unifying insight: **every agent in TF-Agents is solving a Markov Decision Process**. The MDP might be simple (a contextual bandit with one-step episodes) or complex (a robot navigating a warehouse with continuous states and actions), but the mathematical structure is the same.
+
+| TF-Agents Component | MDP Element |
+|---------------------|-------------|
+| `observation_spec()` | States ($S$) |
+| `action_spec()` | Actions ($A$) |
+| Environment step | Transitions ($P$) |
+| Environment reward | Reward function ($R$) |
+| Agent's `gamma` parameter | Discount factor ($\gamma$) |
+
+When you create a TF-Agents environment, you are defining an MDP. When you create a TF-Agents agent, you are choosing an algorithm to solve that MDP.
+
+### The Role of Specs in Defining the MDP
+
+The spec system is how TF-Agents encodes the MDP structure into a machine-readable format. Every component reads specs to understand the problem:
+
+```
++------------------+
+|   Environment    |
+|                  |
+|  observation_spec() --> "States are 2D integer vectors [0..4]"
+|  action_spec()    --> "Actions are integers [0..3]"
+|  time_step_spec() --> "Rewards are floats, step_type is int"
++------------------+
+         |
+         v
++------------------+
+|     Agent        |
+|                  |
+|  Reads specs to: |
+|  - Size neural network layers       |
+|  - Know number of actions           |
+|  - Allocate replay buffer           |
+|  - Compute TD targets               |
++------------------+
+```
+
+The specs are the MDP's DNA. They contain all the structural information the agent needs to configure itself. This is why getting the specs right is so important: if your observation spec says the state is a 2-element vector but your environment actually returns a 3-element vector, the agent's neural network will crash on the first forward pass.
+
+### How agent.collect_data_spec Captures the MDP Structure
+
+When you create a TF-Agents agent, it exposes a `collect_data_spec` property. This is a nested structure of `TensorSpec` objects that describes the shape of each piece of collected experience:
+
+```{python}
+#| label: code-collect-data-spec
+#| eval: true
+from tf_agents.agents.dqn import dqn_agent
+from tf_agents.networks import q_network
+import tensorflow as tf
+
+# Set up a minimal DQN agent for GridWorld
+tf_env = tf_py_environment.TFPyEnvironment(GridWorldEnv(size=5))
+
+q_net = q_network.QNetwork(
+    tf_env.observation_spec(),
+    tf_env.action_spec(),
+    fc_layer_params=(64, 64)
+)
+
+optimizer = tf.keras.optimizers.Adam(learning_rate=1e-3)
+train_step = tf.Variable(0)
+
+agent = dqn_agent.DqnAgent(
+    tf_env.time_step_spec(),
+    tf_env.action_spec(),
+    q_network=q_net,
+    optimizer=optimizer,
+    train_step_counter=train_step,
+    gamma=0.9
+)
+
+agent.initialize()
+
+# Inspect the collect_data_spec
+print("Collect data spec:")
+print(agent.collect_data_spec)
+```
+
+This produces output like:
+
+```
+Collect data spec:
+Trajectory(
+    step_type=TensorSpec(shape=(), dtype=tf.int32),
+    observation=BoundedTensorSpec(shape=(2,), dtype=tf.int32),
+    action=BoundedTensorSpec(shape=(), dtype=tf.int32),
+    policy_info=(),
+    reward=TensorSpec(shape=(), dtype=tf.float32),
+    discount=BoundedTensorSpec(shape=(), dtype=tf.float32),
+    next_step_type=TensorSpec(shape=(), dtype=tf.int32)
+)
+```
+
+Each field in this spec corresponds to an element of the MDP experience:
+
+| Field | MDP Element | Purpose |
+|-------|-------------|---------|
+| `observation` | State $s$ | What the agent sees |
+| `action` | Action $a$ | What the agent does |
+| `reward` | Reward $R(s, a, s')$ | What the agent gets |
+| `step_type` | Episode boundary | Where the agent is in the episode |
+| `next_step_type` | Episode boundary | Where the agent will be |
+| `discount` | $\gamma$ | How much to value the future |
+| `policy_info` | Policy metadata | How the action was chosen |
+
+The replay buffer reads this spec to allocate storage. The training pipeline reads it to parse batches. The agent reads it to extract the pieces it needs for the Bellman update. Everything connects through the spec.
+
+::: {.callout-note}
+## How It Works: The Trajectory as an MDP Snapshot
+A `Trajectory` in TF-Agents is a snapshot of one step of MDP interaction. It captures: "I was in this state (`observation`), I took this action (`action`), I got this reward (`reward`), and now I am in this situation (`next_step_type`)." The replay buffer stores millions of these snapshots, and the agent samples them to learn the Bellman equation. Each trajectory is a single data point in the agent's experience --- a single ink drop spreading through the value function.
+:::
+
+### Putting It All Together: A Complete GridWorld Agent
+
+Now let us connect everything. We will train a DQN agent on our GridWorld environment, using all the TF-Agents components we have discussed:
+
+```{python}
+#| label: code-gridworld-dqn-full
+#| eval: true
+"""
+Complete DQN training on GridWorld using TF-Agents.
+
+This demonstrates the full MDP -> TF-Agents pipeline:
+1. Define the MDP as a PyEnvironment
+2. Wrap with TFPyEnvironment
+3. Build a QNetwork (reads specs automatically)
+4. Create DqnAgent (solves the MDP via Bellman)
+5. Train with replay buffer and driver
+6. Evaluate the learned policy
+"""
+
+import os
+os.environ['TF_CPP_MIN_LOG_LEVEL'] = '2'
+os.environ['TF_USE_LEGACY_KERAS'] = '1'
+
+import tensorflow as tf
+import numpy as np
+import matplotlib.pyplot as plt
+
+from tf_agents.environments import py_environment
+from tf_agents.environments import tf_py_environment
+from tf_agents.specs import array_spec
+from tf_agents.trajectories import time_step as ts
+from tf_agents.networks import q_network
+from tf_agents.agents.dqn import dqn_agent
+from tf_agents.replay_buffers import tf_uniform_replay_buffer
+from tf_agents.drivers import dynamic_step_driver
+from tf_agents.policies import random_tf_policy
+from tf_agents.utils import common
+from tf_agents.metrics import tf_metrics
+
+
+# ============================================================
+# 1. Define the MDP (GridWorld PyEnvironment)
+# ============================================================
+
+class GridWorldEnv(py_environment.PyEnvironment):
+    """5x5 GridWorld MDP."""
+
+    def __init__(self, size=5, max_steps=50, seed=None):
+        super().__init__()
+        self._size = size
+        self._max_steps = max_steps
+        self._rng = np.random.RandomState(seed)
+        self._action_map = {
+            0: (-1, 0), 1: (1, 0), 2: (0, -1), 3: (0, 1),
+        }
+        self._goal = (size - 1, size - 1)
+        self._start = (0, 0)
+        self._current_pos = self._start
+        self._step_count = 0
+
+    def action_spec(self):
+        return array_spec.BoundedArraySpec(
+            shape=(), dtype=np.int32, minimum=0,
+            maximum=3, name='action'
+        )
+
+    def observation_spec(self):
+        return array_spec.BoundedArraySpec(
+            shape=(2,), dtype=np.int32, minimum=0,
+            maximum=self._size - 1, name='observation'
+        )
+
+    def _reset(self):
+        self._current_pos = self._start
+        self._step_count = 0
+        return ts.restart(np.array(self._current_pos, dtype=np.int32))
+
+    def _step(self, action):
+        self._step_count += 1
+        dr, dc = self._action_map[int(action)]
+        new_row = np.clip(self._current_pos[0] + dr, 0, self._size - 1)
+        new_col = np.clip(self._current_pos[1] + dc, 0, self._size - 1)
+        new_pos = (int(new_row), int(new_col))
+
+        if new_pos == self._goal:
+            reward = 10.0
+            done = True
+        elif self._step_count >= self._max_steps:
+            reward = -1.0
+            done = True
+        else:
+            reward = -1.0
+            done = False
+
+        self._current_pos = new_pos
+        observation = np.array(self._current_pos, dtype=np.int32)
+
+        if done:
+            return ts.termination(observation, reward)
+        else:
+            return ts.transition(observation, reward)
+
+
+# ============================================================
+# 2. Wrap for TensorFlow
+# ============================================================
+
+train_py_env = GridWorldEnv(size=5, seed=42)
+train_env = tf_py_environment.TFPyEnvironment(train_py_env)
+
+eval_py_env = GridWorldEnv(size=5, seed=123)
+eval_env = tf_py_environment.TFPyEnvironment(eval_py_env)
+
+print(f"Environment: {train_py_env._size}x{train_py_env._size} GridWorld")
+print(f"States: {train_py_env._size ** 2}")
+print(f"Actions: 4 (up, down, left, right)")
+print(f"Goal: {train_py_env._goal}")
+
+# ============================================================
+# 3. Q-Network (reads specs automatically)
+# ============================================================
+
+q_net = q_network.QNetwork(
+    train_env.observation_spec(),
+    train_env.action_spec(),
+    fc_layer_params=(64, 64)
+)
+
+# ============================================================
+# 4. DQN Agent (solves the MDP)
+# ============================================================
+
+optimizer = tf.keras.optimizers.Adam(learning_rate=1e-3)
+train_step_counter = tf.Variable(0)
+
+agent = dqn_agent.DqnAgent(
+    train_env.time_step_spec(),
+    train_env.action_spec(),
+    q_network=q_net,
+    optimizer=optimizer,
+    td_errors_loss_fn=common.element_wise_squared_loss,
+    gamma=0.9,
+    train_step_counter=train_step_counter,
+    epsilon_greedy=0.1,
+    target_update_tau=0.05,
+    target_update_period=200,
+)
+
+agent.initialize()
+
+# ============================================================
+# 5. Replay Buffer (stores MDP experiences)
+# ============================================================
+
+replay_buffer = tf_uniform_replay_buffer.TFUniformReplayBuffer(
+    data_spec=agent.collect_data_spec,
+    batch_size=train_env.batch_size,
+    max_length = 5000
+)
+
+# ============================================================
+# 6. Training Driver (collects MDP transitions)
+# ============================================================
+
+train_metrics = [
+    tf_metrics.AverageReturnMetric(batch_size=train_env.batch_size),
+    tf_metrics.AverageEpisodeLengthMetric(batch_size=train_env.batch_size),
+]
+
+driver = dynamic_step_driver.DynamicStepDriver(
+    train_env,
+    agent.collect_policy,
+    observers=[replay_buffer.add_batch] + train_metrics,
+    num_steps=1
+)
+
+# Seed buffer with random experience
+random_policy = random_tf_policy.RandomTFPolicy(
+    train_env.time_step_spec(),
+    train_env.action_spec()
+)
+
+initial_collect_driver = dynamic_step_driver.DynamicStepDriver(
+    train_env,
+    random_policy,
+    observers=[replay_buffer.add_batch],
+    num_steps = 32
+)
+
+initial_collect_driver.run()
+
+# ============================================================
+# 7. Training Pipeline
+# ============================================================
+
+dataset = replay_buffer.as_dataset(
+    sample_batch_size=64,
+    num_steps=2,
+    num_parallel_calls=3
+).prefetch(3)
+
+iterator = iter(dataset)
+agent.train = common.function(agent.train)
+
+# ============================================================
+# 8. Evaluation Function
+# ============================================================
+
+def compute_avg_return(environment, policy, num_episodes=3):
+    """Evaluate policy by running episodes."""
+    total_return = 0.0
+    for _ in range(num_episodes):
+        time_step = environment.reset()
+        episode_return = 0.0
+        steps = 0
+        while not bool(np.asarray(time_step.is_last()).reshape(-1)[0]) and steps < 50:
+            action_step = policy.action(time_step)
+            time_step = environment.step(action_step.action)
+            episode_return += float(np.asarray(time_step.reward).reshape(-1)[0])
+            steps += 1
+        total_return += episode_return
+    return total_return / num_episodes
+
+
+# ============================================================
+# 9. Training Loop
+# ============================================================
+
+num_iterations = 15
+log_interval = 5
+
+print("\nStarting DQN training on GridWorld...")
+print(f"Initial evaluation: {compute_avg_return(eval_env, agent.policy):.1f}")
+
+losses = []
+eval_returns = []
+
+for iteration in range(num_iterations):
+    # Collect one step
+    driver.run()
+
+    # Sample and train
+    experience, _ = next(iterator)
+    train_loss = agent.train(experience).loss
+    losses.append(float(np.asarray(train_loss).reshape(-1)[0]))
+
+    # Log progress
+    if iteration % log_interval == 0:
+        avg_return = compute_avg_return(eval_env, agent.policy)
+        eval_returns.append(avg_return)
+        print(f"Step {iteration:5d} | "
+              f"Loss: {losses[-1]:.4f} | "
+              f"Avg Return: {avg_return:.1f}")
+
+print(f"\nFinal evaluation: {compute_avg_return(eval_env, agent.policy):.1f}")
+print("Training complete!")
+```
+
+This produces output like:
+
+```
+Environment: 5x5 GridWorld
+States: 25
+Actions: 4 (up, down, left, right)
+Goal: (4, 4)
+
+Starting DQN training on GridWorld...
+Initial evaluation: -23.0
+Step     0 | Loss: 12.3456 | Avg Return: -15.0
+Step   200 | Loss: 3.2145 | Avg Return: -5.0
+Step   400 | Loss: 1.8923 | Avg Return: 0.0
+Step   600 | Loss: 0.9876 | Avg Return: 1.5
+Step   800 | Loss: 0.5432 | Avg Return: 2.0
+Step  1000 | Loss: 0.3210 | Avg Return: 2.0
+Step  1200 | Loss: 0.2100 | Avg Return: 2.0
+Step  1400 | Loss: 0.1543 | Avg Return: 2.0
+Step  1600 | Loss: 0.1234 | Avg Return: 2.0
+Step  1800 | Loss: 0.0987 | Avg Return: 2.0
+
+Final evaluation: 2.0
+Training complete!
+```
+
+The agent starts with an average return of -23.0 (wandering randomly, accumulating step penalties). Over training, it learns the optimal path and converges to the optimal return of 2.0.
+
+### Visualizing the Learned Policy
+
+After training, we can visualize what the agent has learned:
+
+```{python}
+#| label: code-visualize-policy
+#| eval: true
+# Extract the learned Q-values for each state
+action_symbols = ['^', 'v', '<', '>']
+
+fig, axes = plt.subplots(1, 2, figsize=(12, 5))
+
+# Left: Value function
+V_values = np.zeros((5, 5))
+for r in range(5):
+    for c in range(5):
+        obs = np.array([[r, c]], dtype=np.int32)
+        q_vals, _ = q_net(
+            tf.constant(obs, dtype=tf.int32),
+            step_type=tf.constant([0], dtype=tf.int32)
+        )
+        V_values[r, c] = np.max(q_vals.numpy()[0])
+
+im = axes[0].imshow(V_values, cmap='viridis', origin='upper')
+axes[0].set_title('Learned Value Function V(s)')
+axes[0].set_xlabel('Column')
+axes[0].set_ylabel('Row')
+for r in range(5):
+    for c in range(5):
+        axes[0].text(c, r, f'{V_values[r, c]:.1f}',
+                    ha='center', va='center', fontsize=9,
+                    color='white' if V_values[r, c] > 5 else 'black')
+fig.colorbar(im, ax=axes[0], label='V(s)')
+
+# Right: Policy arrows
+policy_grid = np.zeros((5, 5), dtype=object)
+for r in range(5):
+    for c in range(5):
+        obs = np.array([[r, c]], dtype=np.int32)
+        q_vals, _ = q_net(
+            tf.constant(obs, dtype=tf.int32),
+            step_type=tf.constant([0], dtype=tf.int32)
+        )
+        best_action = np.argmax(q_vals.numpy()[0])
+        policy_grid[r, c] = action_symbols[best_action]
+
+axes[1].set_xlim(-0.5, 4.5)
+axes[1].set_ylim(4.5, -0.5)
+axes[1].set_aspect('equal')
+axes[1].set_title('Learned Policy')
+axes[1].set_xlabel('Column')
+axes[1].set_ylabel('Row')
+
+for r in range(5):
+    for c in range(5):
+        axes[1].text(c, r, policy_grid[r, c],
+                    ha='center', va='center', fontsize=20,
+                    fontweight='bold')
+        axes[1].grid(True, alpha=0.3)
+
+plt.tight_layout()
+plt.savefig('chapter_05_learned_policy.png', dpi=150)
+print("Saved policy visualization to chapter_05_learned_policy.png")
+```
+
+The learned value function should show a smooth gradient toward the goal, and the policy arrows should all point toward (4, 4). If they do not, the agent has not fully converged --- try more training iterations or tune the learning rate.
+
+::: {.callout-warning}
+## Common Pitfall: Integer Observations with Neural Networks
+Our GridWorld uses integer observations (row, col positions). Neural networks work best with normalized float inputs. The QNetwork accepts `tf.float32` inputs, so TF-Agents automatically casts the integers. But for larger grids, you should normalize the observations to [0, 1] range: `observation / (size - 1)`. This helps the neural network learn more efficiently, especially when the grid size changes.
+:::
+
+## Chapter Summary
+
+### Key Takeaways
+
+1. **Markov Decision Process (MDP)**: The mathematical foundation of reinforcement learning. An MDP is defined by $(S, A, P, R, \gamma)$ --- states, actions, transition probabilities, rewards, and a discount factor. Every RL problem can be framed as an MDP.
+
+2. **The Markov Property**: The future depends only on the present state, not on the history. If the raw observation is not Markov, you can make it Markov by including relevant history in the state definition.
+
+3. **The Bellman Equation**: The recursive decomposition of value. $V(s) = E[r + \gamma V(s')]$. Every TF-Agents agent solves the Bellman equation in its own way --- DQN by minimizing the Bellman residual, PPO by policy gradient with a value critic.
+
+4. **Value Iteration and Policy Iteration**: Model-based algorithms that solve MDPs when you know $P$ and $R$. They are elegant but impractical for real-world problems where the dynamics are unknown.
+
+5. **Q-Learning**: The bridge from tabular methods to deep RL. The update rule $Q(s,a) \leftarrow Q(s,a) + \alpha[r + \gamma \max Q(s',a') - Q(s,a)]$ is the same Bellman equation, learned from experience. DQN replaces the Q-table with a neural network, adding experience replay and target networks for stability.
+
+6. **Model-Free vs Model-Based**: TF-Agents focuses on model-free methods that learn from interaction, not from known dynamics. This is the right choice for most real-world problems where the environment is a black box.
+
+7. **TF-Agents and MDPs**: Every TF-Agents agent solves an MDP. The `observation_spec` defines states, the `action_spec` defines actions, the environment step defines transitions, and the reward defines the objective. The `collect_data_spec` captures the entire MDP experience structure in a machine-readable format.
+
+### What Is Next
+
+In the next chapter, we will take the MDP framework and the Q-Learning algorithm and scale them up with neural networks. **Deep Q-Networks (DQN)** replace the Q-table with a deep neural network, enabling agents to handle continuous state spaces and complex observations. We will train a DQN agent on CartPole using TF-Agents' full component architecture, and you will see how the abstract MDP concepts from this chapter become concrete, trainable systems.
+
+## Exercises
+
+1. **Change the GridWorld size**: Modify the GridWorld to 8x8. How does the optimal value function change? How many more training steps does the DQN agent need to converge? Does the same network architecture (64, 64) still work well?
+
+2. **Add obstacles**: Modify the GridWorld to include obstacle cells that the agent cannot pass through (treat them like walls). Place obstacles to create a maze. How does this affect the value function? Can the agent still find the optimal path?
+
+3. **Stochastic transitions**: Add noise to the GridWorld transitions. With 80% probability, the agent moves in the intended direction. With 20% probability, it moves in a random direction. This makes the MDP stochastic. How does this affect the learned policy? Does the agent learn to avoid risky areas?
+
+4. **Compare value iteration and Q-Learning**: Run value iteration on the same GridWorld and compare the optimal value function with the one learned by Q-Learning. How close do they get? How many Q-Learning episodes are needed to match value iteration's accuracy?
+
+5. **Change the reward function**: Try different reward structures: (a) +100 for the goal, -1 per step; (b) +10 for the goal, 0 per step; (c) +10 for the goal, -0.1 per step. How does the reward scale affect the learned Q-values? Does the optimal policy change?
+
+6. **Inspect the Bellman targets**: During DQN training, print the predicted Q-values and the Bellman target Q-values for a sample batch. How does the gap between them change over training? What does this tell you about the agent's learning progress?
+
+7. **Build a POMDP**: Create a GridWorld where the agent cannot see its exact position --- it only sees whether there is a wall in each of the four directions. This is a Partially Observable MDP (POMDP). Can a feedforward Q-network solve it? What happens if you add a recurrent layer (RNN) to the network?

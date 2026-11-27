@@ -1,0 +1,2122 @@
+---
+title: "Chapter 11: Building Custom Environments with TF-Agents"
+author: "Hands-On Reinforcement Learning with TF-Agents"
+format: 
+  html:
+    toc: true
+    toc-depth: 3
+    number-sections: true
+  pdf:
+    documentclass: report
+    number-sections: true
+---
+
+# Building Custom Environments with TF-Agents
+
+> *Up to this point, every environment you have used was built by someone else. CartPole, MountainCar, Atari, MuJoCo — these are the training wheels of reinforcement learning. They are wonderfully designed, carefully tuned, and deliberately solvable. But the real world does not come with a `gymnasium.make()` call. If you want your agent to solve your actual problem, you must build the world it lives in.*
+
+Think of an RL environment as a **stage play**. The agent is the actor on stage, but you — the environment designer — are the playwright, the set designer, the director, and the critic all at once. You decide what the actor can see (observations), what they can do (actions), what happens when they act (state transitions), and how well they performed (rewards). The agent learns to perform, but you build the theater.
+
+This chapter teaches you to construct custom environments from scratch using TF-Agents' `PyEnvironment` framework. We will cover the base class, specs, the `TimeStep` lifecycle, environment wrappers, validation, parallel collection, and the full pipeline from a bare Python class to a trained agent. By the end, you will be able to take any domain — a board game, a supply chain, a robot arm — and wrap it in a TF-Agents-compatible interface that any agent (DQN, PPO, SAC) can train on.
+
+::: {.callout-note}
+## What You'll Learn
+
+- Why custom environments are the bridge between RL theory and real-world applications
+- How to subclass `py_environment.PyEnvironment` and implement the four required methods
+- The `TimeStep` object and its four fields: `step_type`, `reward`, `discount`, `observation`
+- How specs (`ArraySpec`, `BoundedArraySpec`, `TensorSpec`) form the contract between agent and environment
+- How to design a custom environment step-by-step: spec definition, reset logic, step logic, reward design
+- How `TFPyEnvironment` wraps Python environments for TensorFlow graph execution
+- How to build and chain environment wrappers (`TimeLimit`, `RunStats`, `ActionClip`, custom wrappers)
+- How to validate your environment with `random_py_env` and `validate_py_environment`
+- How to plug your custom environment into DQN, PPO, and SAC agents
+- How parallel environments work and why they matter for sample efficiency
+:::
+
+---
+
+## 11.1 Why Custom Environments?
+
+### Real-World Problems Don't Come Pre-Packaged
+
+Every chapter so far has started with a line like this:
+
+```{python}
+#| label: code-suite-gym-load
+#| eval: true
+# TF-Agents / NumPy 2.x compatibility helpers
+import os
+os.environ.setdefault('TF_CPP_MIN_LOG_LEVEL', '2')
+os.environ.setdefault('TF_USE_LEGACY_KERAS', '1')
+import numpy as np
+_orig_unique = np.unique
+def _unique_compat(ar, *args, **kwargs):
+    out = _orig_unique(ar, *args, **kwargs)
+    if isinstance(out, np.ndarray) and out.ndim >= 1 and out.size >= 1:
+        class _Compat(np.ndarray):
+            def __int__(self):
+                return int(np.asarray(self).reshape(-1)[0])
+        return np.asarray(out).view(_Compat)
+    return out
+np.unique = _unique_compat
+
+from tf_agents.environments import suite_gym
+
+env = suite_gym.load('CartPole-v1')
+```
+
+This is convenient for learning. But in the real world, there is no `suite_gym.load('my_company_supply_chain_v1')`. There is no `suite_gym.load('portfolio_optimization_daily')`. There is no `suite_gym.load('warehouse_robot_navigation')`.
+
+**You have to build these yourself.** And that's not a limitation — it's the entire point of reinforcement learning. The environment is where your domain knowledge lives. It's where you encode the rules of your world, the consequences of actions, and the definition of success.
+
+::: {.callout-note}
+## The Environment Is Your Domain Expert
+
+Imagine you're teaching someone to play a board game you invented. You wouldn't hand them a rulebook for Chess and say "figure it out." You'd explain *your* game: the board layout, the pieces, the legal moves, the win condition. The environment is that rulebook. It's the complete specification of your world.
+
+In RL terms:
+- **Observations** = what the agent can see on the board
+- **Actions** = what moves are legal
+- **State transitions** = what happens after each move
+- **Rewards** = how you score the game
+
+You define all four. The agent figures out the strategy.
+:::
+
+### Where Custom Environments Matter
+
+| Domain | What You'd Model | Why No Pre-Built Env Exists |
+|--------|-----------------|----------------------------|
+| Supply chain | Inventory levels, demand, lead times | Every company has different products, suppliers, and constraints |
+| Algorithmic trading | Portfolio positions, market data, transaction costs | Strategies and assets are proprietary |
+| Game design | Game state, player actions, scoring rules | Your game is unique by definition |
+| Robotics | Sensor readings, motor commands, physics | Your robot hardware and workspace are custom |
+| Resource allocation | CPU/memory budgets, job queues, SLAs | Your infrastructure and priorities are specific |
+| Healthcare | Patient vitals, treatment options, outcomes | Protocols and patient populations vary |
+
+: Domains requiring custom environments {#tbl-custom-env-domains}
+
+### TF-Agents Provides the Framework, You Provide the World
+
+TF-Agents doesn't care what your environment does internally. It only cares that your environment speaks its language:
+
+1. It can tell TF-Agents what observations look like (`observation_spec`).
+2. It can tell TF-Agents what actions are valid (`action_spec`).
+3. It can reset itself to a starting state (`_reset`).
+4. It can take an action and return the result (`_step`).
+
+That's it. Four methods. Everything else — the physics, the game logic, the business rules — is your code, running in Python, completely under your control.
+
+**Analogy**: TF-Agents is a **universal remote control**. It doesn't matter whether it's controlling a TV, a sound system, or a smart light — as long as the device responds to the same IR signals, the remote works. Your environment is the device. As long as it responds to `reset()` and `step(action)` with `TimeStep` objects, TF-Agents can train on it.
+
+---
+
+## 11.2 The PyEnvironment Base Class
+
+### Subclassing py_environment.PyEnvironment
+
+The foundation of every custom environment in TF-Agents is the `PyEnvironment` base class. It lives in `tf_agents.environments.py_environment` and provides the interface that all agents, drivers, and replay buffers expect.
+
+```{python}
+#| label: code-pyenvironment-base
+#| eval: false
+# Skeleton only — ellipsis placeholders; see complete environments later in the chapter.
+from tf_agents.environments import py_environment
+from tf_agents.trajectories import time_step as ts
+from tf_agents.specs import array_spec
+import numpy as np
+
+class MyCustomEnvironment(py_environment.PyEnvironment):
+    """A custom reinforcement learning environment."""
+
+    def __init__(self):
+        super().__init__()
+        # Define specs
+        self._observation_spec = ...
+        self._action_spec = ...
+        # Initialize state
+        self._state = ...
+
+    def action_spec(self):
+        return self._action_spec
+
+    def observation_spec(self):
+        return self._observation_spec
+
+    def _reset(self):
+        # Reset the environment state
+        self._state = ...
+        observation = ...
+        return ts.restart(observation)
+
+    def _step(self, action):
+        # Apply action, compute next state and reward
+        self._state = ...
+        observation = ...
+        reward = ...
+        if done:
+            return ts.termination(observation, reward)
+        return ts.transition(observation, reward)
+```
+
+This is the skeleton. Every custom environment you build will follow this exact structure. Let's understand each piece.
+
+### Required Methods
+
+Every `PyEnvironment` subclass must implement exactly four methods:
+
+| Method | Returns | Called When |
+|--------|---------|-------------|
+| `action_spec()` | `ArraySpec` describing valid actions | Agent construction, validation |
+| `observation_spec()` | `ArraySpec` describing observations | Network construction, validation |
+| `_reset()` | `TimeStep` with `step_type=FIRST` | Episode start (explicit or after termination) |
+| `_step(action)` | `TimeStep` with `step_type=MID` or `step_type=LAST` | Every action the agent takes |
+
+: The four required PyEnvironment methods {#tbl-required-methods}
+
+The public `reset()` and `step()` methods are implemented by the base class. They handle bookkeeping (tracking the current time step, validating that you don't call `step()` before `reset()`) and delegate to your `_reset()` and `_step()` implementations. You only implement the underscore-prefixed versions.
+
+::: {.callout-tip}
+## Pro Tip: Never Override reset() or step()
+
+Always implement `_reset()` and `_step()` (with the leading underscore). The base class's `reset()` and `step()` methods handle critical bookkeeping: they store the current time step, validate call order, and manage episode boundaries. If you override the public methods, you'll break this machinery and agents will misbehave.
+:::
+
+### The TimeStep Object
+
+Every call to `_reset()` and `_step()` returns a `TimeStep` — a named tuple that represents a single moment in the environment's lifecycle. It has four fields:
+
+| Field | Type | Shape | Meaning |
+|-------|------|-------|---------|
+| `step_type` | `np.int32` scalar | `()` | `0` = FIRST, `1` = MID, `2` = LAST |
+| `reward` | `np.float32` scalar | `()` | Reward received at this step (`None` on FIRST) |
+| `discount` | `np.float32` scalar | `()` | Discount factor (0.0 on LAST if terminated) |
+| `observation` | varies | per spec | The environment's observation |
+
+: The TimeStep named tuple fields {#tbl-timestep-fields}
+
+**Analogy**: A `TimeStep` is like a **status report** from the world. It tells the agent: "Here's what you see right now, here's what you just earned, and here's whether the game is still going."
+
+### Step Types: FIRST, MID, LAST
+
+The `step_type` field is the most important part of the `TimeStep`. It tells the agent where it is in the episode lifecycle:
+
+| Step Type | Value | When | Reward | Discount |
+|-----------|-------|------|--------|----------|
+| `FIRST` | 0 | Episode start (from `_reset()`) | `None` | 1.0 |
+| `MID` | 1 | Middle of episode (from `_step()`, not done) | scalar | 1.0 |
+| `LAST` | 2 | Episode end (from `_step()`, done) | scalar | 0.0 |
+
+: Step types and their semantics {#tbl-step-types}
+
+TF-Agents provides factory functions to create `TimeStep` objects:
+
+```{python}
+#| label: code-timestep-factories
+#| eval: true
+from tf_agents.trajectories import time_step as ts
+import numpy as np
+
+observation = np.array([0.0], dtype=np.float32)
+reward = np.float32(1.0)
+
+# Episode start
+first = ts.restart(observation)
+
+# Middle of episode (continuing)
+mid = ts.transition(observation, reward, discount=1.0)
+
+# Episode end (terminal)
+last = ts.termination(observation, reward)
+
+# Episode end due to truncation (e.g., time limit)
+trunc = ts.truncation(observation, reward, discount=1.0)
+
+print(first.step_type, mid.step_type, last.step_type, trunc.step_type)
+```
+
+::: {.callout-note}
+## Termination vs. Truncation
+
+TF-Agents distinguishes between two ways an episode can end:
+
+- **Termination** (`ts.termination`): The episode ended because of the environment's own logic (the agent died, the game was won, the pole fell). The `discount` is 0.0 because there is no future.
+
+- **Truncation** (`ts.truncation`): The episode ended because of an external limit (time limit reached, max steps exceeded). The `discount` is 1.0 because the episode could have continued — we just stopped it.
+
+This distinction matters for value estimation. A terminated state has no future value; a truncated state might.
+:::
+
+### A Minimal Working Example
+
+Here's the simplest possible custom environment — a two-state environment where the agent chooses between two actions:
+
+```{python}
+#| label: code-minimal-env
+#| eval: true
+from tf_agents.environments import py_environment
+from tf_agents.trajectories import time_step as ts
+from tf_agents.specs import array_spec, BoundedArraySpec
+import numpy as np
+
+class SimpleTwoStateEnv(py_environment.PyEnvironment):
+    """The agent picks 0 or 1. Action 1 gives +1 reward, action 0 gives -1."""
+
+    def __init__(self):
+        super().__init__()
+        self._action_spec = BoundedArraySpec(
+            shape=(), dtype=np.int32, minimum=0, maximum=1, name='action'
+        )
+        self._observation_spec = array_spec.ArraySpec(
+            shape=(1,), dtype=np.float32, name='observation'
+        )
+        self._state = 0
+
+    def action_spec(self):
+        return self._action_spec
+
+    def observation_spec(self):
+        return self._observation_spec
+
+    def _reset(self):
+        self._state = 0
+        return ts.restart(np.array([0.0], dtype=np.float32))
+
+    def _step(self, action):
+        if action == 1:
+            reward = 1.0
+        else:
+            reward = -1.0
+        self._state += 1
+        observation = np.array([float(self._state)], dtype=np.float32)
+        # Episode ends after 5 steps
+        if self._state >= 5:
+            return ts.termination(observation, reward)
+        return ts.transition(observation, reward)
+```
+
+This environment is trivial, but it demonstrates the complete structure: specs in `__init__`, reset logic in `_reset()`, and step logic in `_step()`. Let's test it:
+
+```{python}
+#| label: code-test-minimal-env
+#| eval: true
+env = SimpleTwoStateEnv()
+
+# Reset
+time_step = env.reset()
+print(f"Step type: {time_step.step_type}")  # 0 (FIRST)
+print(f"Observation: {time_step.observation}")  # [0.]
+print(f"Reward: {time_step.reward}")  # None
+
+# Take a step
+time_step = env.step(1)
+print(f"Step type: {time_step.step_type}")  # 1 (MID)
+print(f"Reward: {time_step.reward}")  # 1.0
+print(f"Observation: {time_step.observation}")  # [1.]
+```
+
+---
+
+## 11.3 Specs: The Contract Between Agent and Environment
+
+### Why Specs Matter
+
+**Analogy**: Specs are like a **restaurant menu**. The observation spec tells the agent "here's what you'll be served." The action spec tells the agent "here's what you can order." If the agent tries to order something not on the menu (an out-of-bounds action), the kitchen rejects it. If the kitchen serves something the agent didn't expect (a differently shaped observation), the agent can't digest it.
+
+Every component in TF-Agents reads specs to configure itself:
+
+- The **agent** reads `action_spec` to know how many actions exist (for the output layer of its network).
+- The **network** reads `observation_spec` to know the input dimension.
+- The **replay buffer** reads both specs to allocate the right amount of memory.
+- The **driver** reads specs to validate data shapes during collection.
+
+If your specs are wrong, everything downstream breaks. Getting specs right is the single most important step in building a custom environment.
+
+### ArraySpec for Observations and Actions
+
+The basic spec type is `ArraySpec`. It describes a numpy array's shape and dtype:
+
+```{python}
+#| label: code-arrayspec
+#| eval: true
+from tf_agents.specs import array_spec
+
+# A simple observation: a 4-element float32 vector
+obs_spec = array_spec.ArraySpec(
+    shape=(4,),
+    dtype=np.float32,
+    name='observation'
+)
+
+# A 2D observation: an 84x84 grayscale image
+image_obs_spec = array_spec.ArraySpec(
+    shape=(84, 84, 1),
+    dtype=np.float32,
+    name='image_observation'
+)
+```
+
+| Parameter | Meaning |
+|-----------|---------|
+| `shape` | Tuple of dimensions. `()` for scalars, `(4,)` for vectors, `(84, 84, 1)` for images |
+| `dtype` | NumPy dtype of the array elements |
+| `name` | Optional string label for debugging |
+
+: ArraySpec parameters {#tbl-arrayspec-params}
+
+### BoundedArraySpec for Constrained Spaces
+
+When your observations or actions have known minimum and maximum values, use `BoundedArraySpec`:
+
+```{python}
+#| label: code-bounded-arrayspec
+#| eval: true
+from tf_agents.specs import BoundedArraySpec
+
+# Discrete action: choose 0, 1, or 2
+action_spec = BoundedArraySpec(
+    shape=(),
+    dtype=np.int32,
+    minimum=0,
+    maximum=2,
+    name='action'
+)
+
+# Continuous action: a single value between -1.0 and 1.0
+continuous_action_spec = BoundedArraySpec(
+    shape=(),
+    dtype=np.float32,
+    minimum=-1.0,
+    maximum=1.0,
+    name='continuous_action'
+)
+
+# Bounded observation: cart position between -4.8 and 4.8
+bounded_obs_spec = BoundedArraySpec(
+    shape=(4,),
+    dtype=np.float32,
+    minimum=[-4.8, -np.inf, -0.418, -np.inf],
+    maximum=[4.8, np.inf, 0.418, np.inf],
+    name='bounded_observation'
+)
+```
+
+| Parameter | Meaning |
+|-----------|---------|
+| `minimum` | Element-wise lower bound. Scalar broadcasts to all elements; array gives per-element bounds |
+| `maximum` | Element-wise upper bound. Same broadcasting rules |
+
+: BoundedArraySpec additional parameters {#tbl-bounded-arrayspec-params}
+
+::: {.callout-warning}
+## Common Pitfall: Spec Shape Mismatch
+
+The shape in your `observation_spec` must exactly match the shape of the observation arrays you return from `_reset()` and `_step()`. If your spec says `(4,)` but you return an array of shape `(1, 4)`, the agent will crash with a shape mismatch error. Always double-check: `spec.shape == observation.shape`.
+:::
+
+### TensorSpec vs ArraySpec (Py vs TF)
+
+TF-Agents uses two parallel spec systems:
+
+| Spec Type | Used By | Data Type | Location |
+|-----------|---------|-----------|----------|
+| `ArraySpec` / `BoundedArraySpec` | `PyEnvironment` | NumPy arrays | Python/eager mode |
+| `TensorSpec` / `BoundedTensorSpec` | `TFPyEnvironment` | TensorFlow tensors | Graph mode |
+
+: ArraySpec vs TensorSpec {#tbl-spec-types}
+
+You define `ArraySpec` in your `PyEnvironment`. When you wrap it with `TFPyEnvironment`, TF-Agents automatically converts `ArraySpec` to `TensorSpec` internally. You never need to create `TensorSpec` manually for a custom environment — just use `ArraySpec` and let the wrapper handle the conversion.
+
+```{python}
+#| label: code-spec-conversion
+#| eval: true
+from tf_agents.environments import tf_py_environment
+
+# Your PyEnvironment uses ArraySpec
+py_env = SimpleTwoStateEnv()
+print(f"PyEnv action spec: {py_env.action_spec()}")
+# BoundedArraySpec(shape=(), dtype=dtype('int32'), ...)
+
+# TFPyEnvironment converts to TensorSpec
+tf_env = tf_py_environment.TFPyEnvironment(py_env)
+print(f"TFEnv action spec: {tf_env.action_spec()}")
+# BoundedTensorSpec(shape=(), dtype=tf.int32, ...)
+```
+
+### Nested Specs for Complex Observations
+
+Some environments have multiple observation modalities — for example, both a camera image and a sensor reading. TF-Agents supports nested specs using dictionaries or named tuples:
+
+```{python}
+#| label: code-nested-specs
+#| eval: true
+from tf_agents.specs import ArraySpec, BoundedArraySpec
+
+# Nested observation spec using a dictionary
+multi_obs_spec = {
+    'camera': ArraySpec(shape=(84, 84, 3), dtype=np.float32),
+    'sensors': ArraySpec(shape=(6,), dtype=np.float32),
+    'text': ArraySpec(shape=(128,), dtype=np.int32),
+}
+
+# The environment returns matching nested observations
+observation = {
+    'camera': np.zeros((84, 84, 3), dtype=np.float32),
+    'sensors': np.zeros((6,), dtype=np.float32),
+    'text': np.zeros((128,), dtype=np.int32),
+}
+```
+
+The agent's network must be designed to accept this nested structure. `EncodingNetwork` in TF-Agents supports nested observation specs through its `input_tensor_spec` parameter.
+
+---
+
+## 11.4 Building a Custom Environment: Walkthrough
+
+Now let's build two real custom environments, each increasing in complexity. We'll go through the full design process: defining the problem, designing specs, implementing reset and step logic, and crafting the reward function.
+
+### 11.4.1 Inventory Management Environment
+
+**The Problem**: You manage a warehouse. Each day, you decide how many units to order from the supplier. Demand is random. If you have stock, you sell and earn revenue. If you run out, you lose sales. If you over-order, you pay holding costs. The goal: maximize profit over time.
+
+**Analogy**: This is like being a **restaurant manager** who has to decide how much food to order each morning. Order too little, and customers leave hungry. Order too much, and the food spoils. The sweet spot changes with the season, the day of the week, and random events (a food festival in town, a competitor closing).
+
+#### Step 1: Define the State
+
+What does the agent need to know to make a good ordering decision?
+
+- Current inventory level (how many units are in stock)
+- Day of the week (demand patterns vary)
+- Recent demand history (is demand trending up or down?)
+
+For our simplified version, we'll use just the inventory level and the day:
+
+```{python}
+#| label: code-inventory-state
+#| eval: true
+import numpy as np
+
+# State: [inventory_level, day_of_week]
+# inventory_level: 0 to 100 units
+# day_of_week: 0 (Monday) to 6 (Sunday)
+inventory_level = 40.0
+day = 0.0
+observation = np.array([inventory_level, day], dtype=np.float32)
+print(observation)
+```
+
+#### Step 2: Define the Action
+
+The agent decides how many units to order:
+
+```{python}
+#| label: code-inventory-action
+#| eval: true
+import numpy as np
+
+# Action: number of units to order (0 to 20)
+units_to_order = 5
+action = np.int32(units_to_order)
+print(action)
+```
+
+#### Step 3: Design the Reward
+
+The reward is the daily profit:
+
+```{python}
+#| label: code-inventory-reward
+#| eval: true
+# Example daily accounting numbers
+units_sold = 12
+selling_price = 10.0
+units_ordered = 5
+unit_cost = 4.0
+remaining_inventory = 28
+holding_cost_per_unit = 0.5
+unmet_demand = 0
+stockout_cost_per_unit = 5.0
+
+# Revenue from sales
+revenue = units_sold * selling_price
+
+# Costs
+ordering_cost = units_ordered * unit_cost
+holding_cost = remaining_inventory * holding_cost_per_unit
+stockout_penalty = unmet_demand * stockout_cost_per_unit
+
+# Net profit (reward)
+reward = revenue - ordering_cost - holding_cost - stockout_penalty
+print(f"Daily reward (profit): {reward:.2f}")
+```
+
+#### Step 4: Implement the Full Environment
+
+```{python}
+#| label: code-inventory-env-full
+#| eval: true
+"""
+Inventory Management Environment
+
+A warehouse manager must decide daily how many units to order.
+Demand is stochastic and varies by day of week.
+"""
+
+from tf_agents.environments import py_environment
+from tf_agents.trajectories import time_step as ts
+from tf_agents.specs import BoundedArraySpec, ArraySpec
+import numpy as np
+
+
+class InventoryManagementEnv(py_environment.PyEnvironment):
+    """
+    Simple inventory management environment.
+
+    State: [inventory_level, day_of_week]
+    Action: units to order (0 to max_order)
+    Reward: daily profit (revenue - costs)
+    Episode: 30 days (one month)
+    """
+
+    def __init__(
+        self,
+        max_inventory=100,
+        max_order=20,
+        selling_price=10.0,
+        unit_cost=4.0,
+        holding_cost=0.5,
+        stockout_cost=5.0,
+        episode_length=30,
+        seed=None,
+    ):
+        super().__init__()
+
+        # Parameters
+        self._max_inventory = max_inventory
+        self._max_order = max_order
+        self._selling_price = selling_price
+        self._unit_cost = unit_cost
+        self._holding_cost = holding_cost
+        self._stockout_cost = stockout_cost
+        self._episode_length = episode_length
+
+        # Random number generator
+        self._rng = np.random.RandomState(seed)
+
+        # Demand patterns by day of week (higher on weekends)
+        self._demand_means = [10, 12, 15, 14, 18, 22, 20]  # Mon-Sun
+        self._demand_std = 3.0
+
+        # Specs
+        self._observation_spec = BoundedArraySpec(
+            shape=(2,),
+            dtype=np.float32,
+            minimum=[0.0, 0.0],
+            maximum=[float(max_inventory), 6.0],
+            name='observation',
+        )
+
+        self._action_spec = BoundedArraySpec(
+            shape=(),
+            dtype=np.int32,
+            minimum=0,
+            maximum=max_order,
+            name='action',
+        )
+
+        # Internal state
+        self._inventory = 0
+        self._day = 0
+        self._step_count = 0
+
+    def action_spec(self):
+        return self._action_spec
+
+    def observation_spec(self):
+        return self._observation_spec
+
+    def _reset(self):
+        """Start of a new month."""
+        self._inventory = self._rng.randint(20, 50)  # Random starting inventory
+        self._day = 0  # Monday
+        self._step_count = 0
+        observation = np.array(
+            [float(self._inventory), float(self._day)], dtype=np.float32
+        )
+        return ts.restart(observation)
+
+    def _generate_demand(self, day_of_week):
+        """Generate stochastic demand for a given day."""
+        mean = self._demand_means[day_of_week]
+        demand = self._rng.normal(mean, self._demand_std)
+        return max(0, int(round(demand)))
+
+    def _step(self, action):
+        """Execute one day: order, face demand, compute profit."""
+        # Clamp action to valid range (safety)
+        order_qty = int(np.clip(action, 0, self._max_order))
+
+        # Receive ordered inventory (arrives immediately for simplicity)
+        self._inventory = min(self._inventory + order_qty, self._max_inventory)
+
+        # Generate demand
+        demand = self._generate_demand(self._day)
+
+        # Fulfill demand
+        units_sold = min(self._inventory, demand)
+        unmet_demand = max(0, demand - self._inventory)
+        self._inventory -= units_sold
+
+        # Compute costs
+        ordering_cost = order_qty * self._unit_cost
+        holding_cost = self._inventory * self._holding_cost
+        stockout_penalty = unmet_demand * self._stockout_cost
+
+        # Compute revenue
+        revenue = units_sold * self._selling_price
+
+        # Net profit
+        reward = revenue - ordering_cost - holding_cost - stockout_penalty
+
+        # Advance day
+        self._step_count += 1
+        self._day = (self._day + 1) % 7  # Cycle through week
+
+        # Observation: [inventory, day_of_week]
+        observation = np.array(
+            [float(self._inventory), float(self._day)], dtype=np.float32
+        )
+
+        # Check episode end
+        if self._step_count >= self._episode_length:
+            return ts.termination(observation, float(reward))
+
+        return ts.transition(observation, float(reward))
+```
+
+#### Understanding the Reward Design
+
+The reward function is the most critical part of any custom environment. Let's analyze this one:
+
+| Component | Formula | Effect |
+|-----------|---------|--------|
+| Revenue | `units_sold * selling_price` | Incentivizes selling more |
+| Ordering cost | `order_qty * unit_cost` | Penalizes excessive ordering |
+| Holding cost | `inventory * holding_cost` | Penalizes overstocking |
+| Stockout penalty | `unmet_demand * stockout_cost` | Penalizes running out of stock |
+
+: Inventory environment reward components {#tbl-inventory-reward}
+
+**Analogy**: The reward function is like a **scorecard** for a business. Revenue is the top line, costs are the expenses, and the reward is the bottom-line profit. If you remove the holding cost, the agent will over-order (no penalty for excess). If you remove the stockout penalty, the agent will under-order (no penalty for lost sales). The balance between these terms shapes the agent's behavior.
+
+#### Testing the Inventory Environment
+
+```{python}
+#| label: code-test-inventory-env
+#| eval: true
+env = InventoryManagementEnv(seed=42)
+
+# Check specs
+print(f"Observation spec: {env.observation_spec()}")
+print(f"Action spec: {env.action_spec()}")
+
+# Run a random episode
+time_step = env.reset()
+total_reward = 0.0
+steps = 0
+
+while not time_step.is_last():
+    action = np.random.randint(0, 21)  # Random action
+    time_step = env.step(action)
+    total_reward += time_step.reward
+    steps += 1
+
+print(f"Episode length: {steps} steps")
+print(f"Total reward: {total_reward:.2f}")
+```
+
+### 11.4.2 Custom Card Game Environment
+
+**The Problem**: A simplified card game where the agent draws cards from a deck and must decide whether to "hit" (draw another card) or "stand" (stop). The goal is to get as close to 21 as possible without going over — a Blackjack-like game, but with a twist: the agent plays against a dealer with known rules.
+
+**Analogy**: This is like teaching someone to play a casino game **without telling them the rules**. They have to figure out through trial and error that 21 is good, going over is bad, and the dealer's behavior is predictable.
+
+#### Step 1: Define the State
+
+The agent needs to know:
+- Its own hand total
+- The dealer's visible card
+- Whether the agent has a usable ace (for flexibility)
+
+```{python}
+#| label: code-card-game-state
+#| eval: true
+import numpy as np
+
+# State: [player_total, dealer_showing_card, has_usable_ace]
+# player_total: 4 to 30 (can go over 21)
+# dealer_showing_card: 1 to 10 (Ace through 10)
+# has_usable_ace: 0 or 1
+player_total = 12.0
+dealer_card = 7.0
+has_ace = 0
+observation = np.array([player_total, dealer_card, float(has_ace)], dtype=np.float32)
+print(observation)
+```
+
+#### Step 2: Define the Action
+
+Two actions: hit (0) or stand (1).
+
+```{python}
+#| label: code-card-game-action
+#| eval: true
+from tf_agents.specs import BoundedArraySpec
+# Action: 0 = hit, 1 = stand
+action_spec = BoundedArraySpec(shape=(), dtype=np.int32, minimum=0, maximum=1)
+```
+
+#### Step 3: Design the Reward
+
+- +1 for winning (beating the dealer without busting)
+- -1 for losing (busting or dealer beats you)
+- 0 for a tie (push)
+
+#### Step 4: Implement the Full Environment
+
+```{python}
+#| label: code-card-game-env-full
+#| eval: true
+"""
+Simplified Blackjack Environment
+
+The agent plays against a dealer with fixed rules.
+Actions: hit (0) or stand (1).
+Reward: +1 win, -1 loss, 0 tie.
+"""
+
+from tf_agents.environments import py_environment
+from tf_agents.trajectories import time_step as ts
+from tf_agents.specs import BoundedArraySpec
+import numpy as np
+
+
+class BlackjackEnv(py_environment.PyEnvironment):
+    """
+    Simplified Blackjack for reinforcement learning.
+
+    The agent sees: [player_total, dealer_showing, has_usable_ace]
+    Actions: 0 = hit, 1 = stand
+    Reward: +1 win, -1 loss, 0 push
+    """
+
+    def __init__(self, num_decks=1, seed=None):
+        super().__init__()
+
+        self._num_decks = num_decks
+        self._rng = np.random.RandomState(seed)
+
+        # Specs
+        self._observation_spec = BoundedArraySpec(
+            shape=(3,),
+            dtype=np.float32,
+            minimum=[4.0, 1.0, 0.0],
+            maximum=[30.0, 10.0, 1.0],
+            name='observation',
+        )
+
+        self._action_spec = BoundedArraySpec(
+            shape=(),
+            dtype=np.int32,
+            minimum=0,
+            maximum=1,
+            name='action',
+        )
+
+        # Internal state
+        self._deck = []
+        self._player_hand = []
+        self._dealer_hand = []
+
+    def action_spec(self):
+        return self._action_spec
+
+    def observation_spec(self):
+        return self._observation_spec
+
+    def _create_deck(self):
+        """Create a shuffled deck (or multiple decks)."""
+        # Each deck: 4 suits x 13 ranks
+        # Ranks: 1(Ace), 2-9, 10(J), 10(Q), 10(K)
+        single_deck = []
+        for _ in range(self._num_decks):
+            for rank in list(range(1, 10)) + [10, 10, 10, 10]:
+                single_deck.append(rank)
+        self._rng.shuffle(single_deck)
+        self._deck = single_deck
+
+    def _draw_card(self):
+        """Draw a card from the deck, reshuffle if needed."""
+        if len(self._deck) < 10:
+            self._create_deck()
+        return self._deck.pop()
+
+    def _hand_value(self, hand):
+        """Calculate hand value, checking for usable ace."""
+        total = sum(hand)
+        has_usable_ace = 1 if (1 in hand and total + 10 <= 21) else 0
+        if has_usable_ace:
+            total += 10
+        return total, has_usable_ace
+
+    def _get_observation(self):
+        """Return the current observation."""
+        player_total, has_ace = self._hand_value(self._player_hand)
+        dealer_showing = self._dealer_hand[0] if self._dealer_hand else 1
+        return np.array(
+            [float(player_total), float(dealer_showing), float(has_ace)],
+            dtype=np.float32,
+        )
+
+    def _reset(self):
+        """Start a new hand."""
+        self._create_deck()
+        self._player_hand = [self._draw_card(), self._draw_card()]
+        self._dealer_hand = [self._draw_card(), self._draw_card()]
+
+        # Check for natural blackjack
+        player_total, _ = self._hand_value(self._player_hand)
+        dealer_total, _ = self._hand_value(self._dealer_hand)
+
+        # `_reset` must return a FIRST timestep. Resolve naturals on the first step.
+        self._natural_reward = None
+        if player_total == 21 or dealer_total == 21:
+            if player_total == 21 and dealer_total == 21:
+                self._natural_reward = 0.0  # Push
+            elif player_total == 21:
+                self._natural_reward = 1.5  # Blackjack pays 3:2
+            else:
+                self._natural_reward = -1.0  # Dealer blackjack
+
+        return ts.restart(self._get_observation())
+
+    def _dealer_play(self):
+        """Dealer hits on soft 17 or less."""
+        while True:
+            total, has_ace = self._hand_value(self._dealer_hand)
+            if total < 17 or (total == 17 and has_ace):
+                self._dealer_hand.append(self._draw_card())
+            else:
+                break
+
+    def _step(self, action):
+        """Player takes an action."""
+        if self._natural_reward is not None:
+            reward = self._natural_reward
+            self._natural_reward = None
+            return ts.termination(self._get_observation(), reward)
+
+        if action == 0:  # Hit
+            self._player_hand.append(self._draw_card())
+            player_total, _ = self._hand_value(self._player_hand)
+
+            if player_total > 21:
+                # Player busts
+                return ts.termination(self._get_observation(), -1.0)
+            else:
+                return ts.transition(self._get_observation(), 0.0)
+
+        elif action == 1:  # Stand
+            # Dealer plays
+            self._dealer_play()
+            player_total, _ = self._hand_value(self._player_hand)
+            dealer_total, _ = self._hand_value(self._dealer_hand)
+
+            if dealer_total > 21:
+                reward = 1.0  # Dealer busts
+            elif player_total > dealer_total:
+                reward = 1.0  # Player wins
+            elif player_total < dealer_total:
+                reward = -1.0  # Dealer wins
+            else:
+                reward = 0.0  # Push
+
+            return ts.termination(self._get_observation(), reward)
+
+        else:
+            raise ValueError(f"Invalid action: {action}")
+```
+
+#### Reward Design Analysis
+
+The Blackjack reward function is sparse — the agent gets 0 at every step until the episode ends. This is a common pattern in game environments:
+
+| Outcome | Reward | Frequency |
+|---------|--------|-----------|
+| Player busts | -1.0 | ~15% (depends on strategy) |
+| Dealer busts | +1.0 | ~10% |
+| Player wins | +1.0 | ~35% |
+| Dealer wins | -1.0 | ~35% |
+| Push (tie) | 0.0 | ~5% |
+
+: Blackjack reward distribution {#tbl-blackjack-reward}
+
+**Analogy**: Sparse rewards are like a **final exam**. The student gets no feedback during the semester — only a grade at the end. This makes learning harder because the agent can't tell which individual decisions were good or bad. Dense rewards (like the inventory environment) are like homework with immediate feedback — every step teaches something.
+
+---
+
+## 11.5 Wrapping PyEnvironment into TFPyEnvironment
+
+### TFPyEnvironment Bridges Python Envs to TensorFlow Graphs
+
+Your `PyEnvironment` runs in Python. But TF-Agents agents, drivers, and replay buffers run inside TensorFlow graphs. The `TFPyEnvironment` class is the bridge between these two worlds.
+
+```{python}
+#| label: code-tfpy-wrap
+#| eval: true
+from tf_agents.environments import tf_py_environment
+
+# Your custom PyEnvironment
+py_env = InventoryManagementEnv(seed=42)
+
+# Wrap it for TensorFlow
+tf_env = tf_py_environment.TFPyEnvironment(py_env)
+
+# Now it returns TensorFlow tensors
+time_step = tf_env.reset()
+print(f"Observation type: {type(time_step.observation)}")
+# <class 'tensorflow.python.framework.ops.EagerTensor'>
+print(f"Observation shape: {time_step.observation.shape}")
+# (1, 2) — batch dimension added
+```
+
+### How TFPyEnvironment Works Internally
+
+**Analogy**: `TFPyEnvironment` is like a **translator at the United Nations**. The Python environment speaks "NumPy" and the TensorFlow graph speaks "Tensor." The translator listens to one side, converts the message, and delivers it to the other.
+
+Under the hood, `TFPyEnvironment` uses `tf.py_function` to wrap your Python methods:
+
+```{python}
+#| label: code-tfpy-internal
+#| eval: false
+# Illustrative pseudocode only (references self / TimeStep outside a class).
+# Simplified view of what TFPyEnvironment does:
+def tf_reset():
+    time_step = tf.py_function(
+        func=self._py_env.reset,
+        inp=[],
+        Tout=[tf.int32, tf.float32, tf.float32, tf.float32]
+    )
+    return TimeStep(*time_step)
+
+def tf_step(action):
+    time_step = tf.py_function(
+        func=self._py_env.step,
+        inp=[action],
+        Tout=[tf.int32, tf.float32, tf.float32, tf.float32]
+    )
+    return TimeStep(*time_step)
+```
+
+The `tf.py_function` call:
+1. Takes your Python method (`reset` or `step`).
+2. Converts TensorFlow tensor inputs to NumPy arrays.
+3. Calls your Python method.
+4. Converts the NumPy outputs back to TensorFlow tensors.
+
+This means your environment code runs in Python (with all its flexibility), but the interface is TensorFlow-compatible.
+
+::: {.callout-warning}
+## Performance Note: tf.py_function Overhead
+
+Every call to `tf_env.step()` crosses the Python/TensorFlow boundary. This adds overhead — typically 0.1-1ms per call. For simple environments like CartPole, this is negligible. For complex environments with heavy computation, the overhead is small compared to the environment's own cost. But if you're running thousands of parallel environments, this boundary-crossing can become a bottleneck. That's when you'd consider writing a native TensorFlow environment (beyond the scope of this chapter).
+:::
+
+### Batched Environments: Why and How
+
+When you wrap a `PyEnvironment` with `TFPyEnvironment`, TF-Agents automatically adds a **batch dimension** to all outputs:
+
+| Component | PyEnvironment Output | TFPyEnvironment Output |
+|-----------|---------------------|----------------------|
+| Observation | `(2,)` | `(1, 2)` |
+| Reward | scalar | `(1,)` |
+| Action input | scalar | `(1,)` |
+
+: Batch dimension added by TFPyEnvironment {#tbl-batch-dimension}
+
+The batch dimension is always 1 for a single environment. When you use parallel environments (Section 11.9), the batch dimension equals the number of parallel environments.
+
+```{python}
+#| label: code-tfpy-batch
+#| eval: true
+import tensorflow as tf
+from tf_agents.environments import tf_py_environment
+
+# Single environment
+py_env = InventoryManagementEnv(seed=42)
+tf_env = tf_py_environment.TFPyEnvironment(py_env)
+print(f"Batch size: {tf_env.batch_size}")  # 1
+
+# The batch dimension flows through everything:
+time_step = tf_env.reset()
+print(f"Observation shape: {time_step.observation.shape}")  # (1, 2)
+
+# When you pass actions, they need the batch dimension too:
+action = tf.constant([5], dtype=tf.int32)  # shape (batch_size,)
+time_step = tf_env.step(action)
+print(f"Reward shape: {time_step.reward.shape}")
+```
+
+**Why the batch dimension?** It allows the same code to work with single environments and parallel environments without changes. The agent's networks are built to accept batched inputs, so the data flows through the pipeline uniformly regardless of how many environments are running.
+
+---
+
+## 11.6 Environment Wrappers
+
+### The Decorator Pattern
+
+**Analogy**: Environment wrappers are like **phone cases**. The phone (your environment) works fine on its own. But you add a case (wrapper) to get extra features: shock protection (safety limits), a kickstand (episode length capping), or a card holder (statistics tracking). The phone still works exactly the same — the case just adds functionality around it.
+
+TF-Agents uses the **decorator pattern** for environment wrappers. Each wrapper is a `PyEnvironment` subclass that holds another `PyEnvironment` internally and delegates most calls to it, while adding specific behavior:
+
+```{python}
+#| label: code-wrapper-pattern
+#| eval: true
+class MyWrapper(py_environment.PyEnvironment):
+    def __init__(self, env):
+        super().__init__()
+        self._env = env  # The wrapped environment
+
+    def action_spec(self):
+        return self._env.action_spec()  # Pass through
+
+    def observation_spec(self):
+        return self._env.observation_spec()  # Pass through
+
+    def _reset(self):
+        return self._env._reset()  # Pass through (or modify)
+
+    def _step(self, action):
+        # Maybe modify action before passing to env
+        action = self._modify_action(action)
+        time_step = self._env._step(action)
+        # Maybe modify time_step before returning
+        return time_step
+```
+
+### TimeLimit Wrapper
+
+The most commonly used wrapper. It caps the maximum number of steps per episode, preventing infinite loops:
+
+```{python}
+#| label: code-time-limit-wrapper
+#| eval: true
+from tf_agents.environments import wrappers
+
+# Cap episodes at 200 steps
+env = InventoryManagementEnv(episode_length=365)  # Full year
+env = wrappers.TimeLimit(env, duration=200)
+
+# Now episodes end after 200 steps, even if the underlying
+# environment would continue
+```
+
+**Why use it?** Some environments don't have natural episode boundaries. A trading environment could run forever. The `TimeLimit` wrapper ensures episodes terminate, which is required for value-based methods (DQN) that need episode boundaries to compute returns.
+
+### RunStats Wrapper
+
+Collects statistics about episode length and total reward:
+
+```{python}
+#| label: code-run-stats-wrapper
+#| eval: true
+from tf_agents.environments import wrappers
+import numpy as np
+
+env = wrappers.RunStats(InventoryManagementEnv(seed=42))
+
+# Run a short episode so counters update
+time_step = env.reset()
+while not time_step.is_last():
+    time_step = env.step(np.int32(5))
+
+# RunStats exposes counters as properties (not get_stats())
+print(f"Episodes: {env.episodes}")
+print(f"Resets: {env.resets}")
+print(f"Total steps: {env.total_steps}")
+print(f"Last episode steps: {env.episode_steps}")
+```
+
+**Why use it?** During development, you want quick feedback on whether your environment is working. `RunStats` gives you a dashboard without needing to set up the full metrics pipeline.
+
+### ActionClip Wrapper
+
+Clips actions to the valid range defined by the action spec:
+
+```{python}
+#| label: code-action-clip-wrapper
+#| eval: true
+from tf_agents.environments import wrappers
+import numpy as np
+
+env = wrappers.ActionClipWrapper(InventoryManagementEnv(seed=42))
+
+# If the agent tries to output action=25 when max is 20,
+# the wrapper clips it to 20 before passing to the environment
+time_step = env.reset()
+time_step = env.step(np.int32(25))
+print(f"Clipped step reward: {time_step.reward}")
+```
+
+**Why use it?** During early training, the agent's policy is essentially random and may produce out-of-bounds actions. The `ActionClip` wrapper prevents crashes by clamping actions to valid ranges. It's a safety net during development.
+
+### Building Your Own Wrappers
+
+You can create custom wrappers for domain-specific needs. Here are two examples:
+
+#### Reward Scaling Wrapper
+
+Scales rewards by a constant factor — useful when your reward magnitudes are too large or too small for the agent's learning rate:
+
+```{python}
+#| label: code-reward-scaling-wrapper
+#| eval: true
+class RewardScalingWrapper(py_environment.PyEnvironment):
+    """Scales all rewards by a constant factor."""
+
+    def __init__(self, env, scale=0.01):
+        super().__init__()
+        self._env = env
+        self._scale = scale
+
+    def action_spec(self):
+        return self._env.action_spec()
+
+    def observation_spec(self):
+        return self._env.observation_spec()
+
+    def _reset(self):
+        return self._env._reset()
+
+    def _step(self, action):
+        time_step = self._env._step(action)
+        # Scale the reward
+        if time_step.reward is not None:
+            scaled_reward = time_step.reward * self._scale
+            return time_step._replace(reward=scaled_reward)
+        return time_step
+
+
+# Usage: scale rewards down by 100x
+env = RewardScalingWrapper(InventoryManagementEnv(), scale=0.01)
+```
+
+#### Observation Normalization Wrapper
+
+Normalizes observations to have zero mean and unit variance — critical when observation features have wildly different scales:
+
+```{python}
+#| label: code-obs-normalization-wrapper
+#| eval: true
+class ObservationNormalizationWrapper(py_environment.PyEnvironment):
+    """Normalizes observations using running mean and std."""
+
+    def __init__(self, env, clip_min=-5.0, clip_max=5.0):
+        super().__init__()
+        self._env = env
+        self._clip_min = clip_min
+        self._clip_max = clip_max
+        self._mean = None
+        self._var = None
+        self._count = 0
+
+    def action_spec(self):
+        return self._env.action_spec()
+
+    def observation_spec(self):
+        return self._env.observation_spec()
+
+    def _update_stats(self, observation):
+        """Update running mean and variance."""
+        if self._mean is None:
+            self._mean = observation.copy()
+            self._var = np.zeros_like(observation)
+        else:
+            self._count += 1
+            delta = observation - self._mean
+            self._mean += delta / self._count
+            delta2 = observation - self._mean
+            self._var += delta * delta2
+
+    def _normalize(self, observation):
+        """Normalize and clip the observation."""
+        if self._mean is None:
+            return observation
+        std = np.sqrt(self._var / max(1, self._count) + 1e-8)
+        normalized = (observation - self._mean) / std
+        return np.clip(normalized, self._clip_min, self._clip_max)
+
+    def _reset(self):
+        time_step = self._env._reset()
+        self._update_stats(time_step.observation)
+        return time_step._replace(observation=self._normalize(time_step.observation))
+
+    def _step(self, action):
+        time_step = self._env._step(action)
+        self._update_stats(time_step.observation)
+        return time_step._replace(observation=self._normalize(time_step.observation))
+```
+
+### Chaining Wrappers
+
+You can stack multiple wrappers like layers of an onion:
+
+```{python}
+#| label: code-wrapper-chaining
+#| eval: true
+from tf_agents.environments import wrappers
+
+# Build from inside out
+env = InventoryManagementEnv(seed=42)           # Core environment
+env = wrappers.TimeLimit(env, duration=200)     # Cap episode length
+env = wrappers.RunStats(env)                     # Track statistics
+env = RewardScalingWrapper(env, scale=0.01)     # Scale rewards
+
+# The outermost wrapper is what you pass to TFPyEnvironment
+tf_env = tf_py_environment.TFPyEnvironment(env)
+```
+
+**Analogy**: Chaining wrappers is like **dressing for winter**. You start with a base layer (the core environment), add insulation (reward scaling), add a windbreaker (time limit), and top it off with a hat (run stats). Each layer does one job well, and together they keep you warm.
+
+---
+
+## 11.7 Validating Your Environment
+
+### Why Validation Matters
+
+Before you plug your custom environment into an agent, you need to verify it works correctly. A buggy environment can cause subtle training failures that are hard to diagnose: the agent doesn't learn, but is it the environment, the network, the learning rate, or the agent itself?
+
+**Analogy**: Validating your environment is like **test-driving a car before a road trip**. You wouldn't drive 500 miles on a car you haven't started. Similarly, you shouldn't train for 10,000 steps on an environment you haven't sanity-checked.
+
+### random_py_env for Sanity Checking
+
+The simplest validation: run your environment with random actions and verify it doesn't crash:
+
+```{python}
+#| label: code-random-env-test
+#| eval: true
+import numpy as np
+
+# Sanity-check with random actions (short loop for notebook runtime)
+random_env = InventoryManagementEnv(seed=42)
+total_returns = []
+episode_lengths = []
+
+for _ in range(20):
+    time_step = random_env.reset()
+    episode_return = 0.0
+    episode_length = 0
+    action_spec = random_env.action_spec()
+
+    while not time_step.is_last():
+        action = np.random.randint(action_spec.minimum, action_spec.maximum + 1)
+        time_step = random_env.step(np.int32(action))
+        episode_return += float(time_step.reward)
+        episode_length += 1
+
+    total_returns.append(episode_return)
+    episode_lengths.append(episode_length)
+
+print(f"Average return: {np.mean(total_returns):.2f} +/- {np.std(total_returns):.2f}")
+print(f"Average length: {np.mean(episode_lengths):.1f}")
+```
+
+### validate_py_environment Utility
+
+TF-Agents provides a built-in validation utility that checks your environment against its specs:
+
+```{python}
+#| label: code-validate-py-env
+#| eval: true
+from tf_agents.environments import utils
+
+# Validate the environment (API uses `episodes`, not `num_episodes`)
+env = InventoryManagementEnv(seed=42)
+utils.validate_py_environment(env, episodes=5)
+print("InventoryManagementEnv validated successfully.")
+```
+
+The `validate_py_environment` function checks:
+
+1. **Spec conformance**: Observations returned by `_reset()` and `_step()` match the shapes and dtypes declared in `observation_spec()`.
+2. **Action validity**: Actions within the spec bounds are accepted without errors.
+3. **Episode termination**: Episodes eventually end (no infinite loops).
+4. **Reward presence**: Rewards are present on non-FIRST steps.
+5. **Step type progression**: Step types follow the pattern FIRST → MID → ... → LAST.
+
+If any check fails, it raises an informative exception:
+
+```
+ValueError: Observation does not match spec.
+  Expected shape: (2,), got shape: (3,)
+```
+
+### Common Pitfalls
+
+| Pitfall | Symptom | Fix |
+|---------|---------|-----|
+| Wrong observation shape | `validate_py_environment` raises shape mismatch | Ensure `observation.shape == observation_spec().shape` |
+| Missing reward on MID steps | Agent receives `None` rewards, training fails | Return `ts.transition(observation, reward)` with a scalar reward |
+| Infinite episodes | `validate_py_environment` hangs | Add a step counter or time limit to guarantee termination |
+| Action out of bounds | Environment crashes on certain actions | Clamp actions in `_step()` or use `ActionClip` wrapper |
+| Forgetting to call `super().__init__()` | Base class state is uninitialized | Always call `super().__init__()` in `__init__` |
+| Returning numpy scalars instead of arrays | Shape mismatch errors | Use `np.array([value])` for vector observations, `np.float32(value)` for scalars |
+| Not resetting internal state in `_reset()` | Episodes start from previous state | Reset ALL internal variables in `_reset()` |
+
+: Common custom environment pitfalls {#tbl-common-pitfalls}
+
+::: {.callout-warning}
+## Common Pitfall: The Dtype Trap
+
+A subtle but common bug: returning `np.float64` observations when your spec says `np.float32`. NumPy defaults to float64, but TensorFlow expects float32. Always explicitly cast:
+
+```{python}
+#| label: code-dtype-cast
+#| eval: true
+# WRONG: observation = np.array([1.0, 2.0])  # dtype is float64
+# RIGHT:
+observation = np.array([1.0, 2.0], dtype=np.float32)
+```
+
+This bug doesn't crash immediately — it manifests as silent training failures where the agent doesn't learn because the data types don't match what the network expects.
+:::
+
+::: {.callout-tip}
+## Pro Tip: Add Logging During Development
+
+While developing your environment, add print statements or logging to `_step()` to verify the reward computation and state transitions:
+
+```{python}
+#| label: code-env-logging
+#| eval: false
+# Snippet only — incomplete _step body with ellipsis placeholders.
+def _step(self, action):
+    # ... compute reward ...
+    print(f"Step {self._step_count}: action={action}, "
+          f"inventory={self._inventory}, reward={reward:.2f}")
+    # ... return time_step ...
+```
+
+Remove the logging once the environment is validated. This is the fastest way to catch reward computation bugs.
+:::
+
+---
+
+## 11.8 Connecting to Agents
+
+### Plugging Your Custom Env into DqnAgent
+
+Now that your custom environment is built and validated, let's connect it to an agent. The process is identical to what we've done with CartPole — only the environment changes.
+
+```{python}
+#| label: code-custom-env-dqn
+#| eval: true
+"""
+Train a DQN agent on the Inventory Management environment.
+"""
+
+import tensorflow as tf
+import numpy as np
+
+from tf_agents.environments import tf_py_environment
+from tf_agents.networks import q_network
+from tf_agents.agents.dqn import dqn_agent
+from tf_agents.replay_buffers import tf_uniform_replay_buffer
+from tf_agents.policies import random_tf_policy
+from tf_agents.metrics import tf_metrics
+from tf_agents.trajectories import trajectory
+from tf_agents.utils import common
+
+# ─── Step 1: Create and wrap the custom environment ────────
+py_env = InventoryManagementEnv(
+    max_inventory=100,
+    max_order=20,
+    selling_price=10.0,
+    unit_cost=4.0,
+    holding_cost=0.5,
+    stockout_cost=5.0,
+    episode_length=30,
+    seed=42,
+)
+
+tf_env = tf_py_environment.TFPyEnvironment(py_env)
+
+print(f"Observation spec: {tf_env.observation_spec()}")
+print(f"Action spec: {tf_env.action_spec()}")
+
+# ─── Step 2: Build the Q-network ───────────────────────────
+q_net = q_network.QNetwork(
+    tf_env.observation_spec(),
+    tf_env.action_spec(),
+    fc_layer_params=(64, 64),
+)
+
+# ─── Step 3: Create the DQN agent ──────────────────────────
+optimizer = tf.keras.optimizers.Adam(learning_rate=1e-3)
+train_step_counter = tf.Variable(0)
+
+dqn = dqn_agent.DqnAgent(
+    time_step_spec=tf_env.time_step_spec(),
+    action_spec=tf_env.action_spec(),
+    q_network=q_net,
+    optimizer=optimizer,
+    td_errors_loss_fn=common.element_wise_squared_loss,
+    train_step_counter=train_step_counter,
+    gamma=0.99,
+    target_update_tau=0.05,
+    target_update_period=100,
+    epsilon_greedy=0.1,
+)
+dqn.initialize()
+
+# ─── Step 4: Create the replay buffer ──────────────────────
+replay_buffer = tf_uniform_replay_buffer.TFUniformReplayBuffer(
+    data_spec=dqn.collect_data_spec,
+    batch_size=tf_env.batch_size,
+    max_length=1000,
+)
+
+# ─── Step 5: Create metrics ────────────────────────────────
+train_metrics = [
+    tf_metrics.AverageReturnMetric(),
+    tf_metrics.AverageEpisodeLengthMetric(),
+]
+
+# Manual collect avoids DynamicStepDriver hangs on some TF 2.19 builds
+def collect_steps(env, policy, buffer, metrics, num_steps, time_step=None):
+    if time_step is None:
+        time_step = env.reset()
+    for _ in range(num_steps):
+        action_step = policy.action(time_step)
+        next_time_step = env.step(action_step.action)
+        traj = trajectory.from_transition(time_step, action_step, next_time_step)
+        buffer.add_batch(traj)
+        for metric in metrics:
+            metric(traj)
+        time_step = next_time_step
+    return time_step
+
+# ─── Step 6: Seed the replay buffer ────────────────────────
+random_policy = random_tf_policy.RandomTFPolicy(
+    time_step_spec=tf_env.time_step_spec(),
+    action_spec=tf_env.action_spec(),
+)
+time_step = collect_steps(
+    tf_env, random_policy, replay_buffer, [], num_steps=64)
+print(f"Buffer size after seeding: {int(replay_buffer.num_frames())}")
+
+# ─── Step 7: Training loop (eager; short for notebook runtime) ─
+num_iterations = 10
+
+print("Starting DQN training on Inventory Management...")
+for iteration in range(num_iterations):
+    time_step = collect_steps(
+        tf_env, dqn.collect_policy, replay_buffer, train_metrics,
+        num_steps=16, time_step=time_step)
+    # get_next is more reliable than as_dataset().take(1) in notebooks
+    experience, _ = replay_buffer.get_next(sample_batch_size=16, num_steps=2)
+    train_loss = dqn.train(experience).loss
+    if iteration % 5 == 0:
+        print(f"Iteration {iteration:4d} | Loss: {float(train_loss):.4f}")
+
+print("Training complete!")
+```
+
+### Connecting to PPOAgent
+
+For environments with continuous actions or where you want a stochastic policy, use PPO:
+
+```{python}
+#| label: code-custom-env-ppo
+#| eval: true
+"""
+Train a PPO agent on the Blackjack environment.
+"""
+
+import tensorflow as tf
+
+from tf_agents.environments import tf_py_environment
+from tf_agents.networks import actor_distribution_network
+from tf_agents.networks import value_network
+from tf_agents.agents.ppo import ppo_agent
+from tf_agents.drivers import dynamic_episode_driver
+from tf_agents.replay_buffers import tf_uniform_replay_buffer
+from tf_agents.metrics import tf_metrics
+from tf_agents.utils import common
+
+# ─── Step 1: Create and wrap the environment ───────────────
+py_env = BlackjackEnv(num_decks=2, seed=42)
+tf_env = tf_py_environment.TFPyEnvironment(py_env)
+
+# ─── Step 2: Build actor and value networks ────────────────
+actor_net = actor_distribution_network.ActorDistributionNetwork(
+    tf_env.observation_spec(),
+    tf_env.action_spec(),
+    fc_layer_params=(64, 64),
+)
+
+value_net = value_network.ValueNetwork(
+    tf_env.observation_spec(),
+    fc_layer_params=(64, 64),
+)
+
+# ─── Step 3: Create the PPO agent ──────────────────────────
+optimizer = tf.keras.optimizers.Adam(learning_rate=3e-4)
+train_step_counter = tf.Variable(0)
+
+ppo = ppo_agent.PPOAgent(
+    time_step_spec=tf_env.time_step_spec(),
+    action_spec=tf_env.action_spec(),
+    optimizer=optimizer,
+    actor_net=actor_net,
+    value_net=value_net,
+    num_epochs=2,
+    entropy_regularization=0.01,
+    importance_ratio_clipping=0.2,
+    use_gae=True,
+    discount_factor=0.99,
+    train_step_counter=train_step_counter,
+)
+ppo.initialize()
+
+# ─── Step 4: Replay buffer (PPO uses smaller buffers) ──────
+replay_buffer = tf_uniform_replay_buffer.TFUniformReplayBuffer(
+    data_spec=ppo.collect_data_spec,
+    batch_size=tf_env.batch_size,
+    max_length=500,
+)
+
+# ─── Step 5: Metrics and driver ────────────────────────────
+train_metrics = [tf_metrics.AverageReturnMetric()]
+
+train_driver = dynamic_episode_driver.DynamicEpisodeDriver(
+    tf_env,
+    ppo.collect_policy,
+    observers=[replay_buffer.add_batch] + train_metrics,
+    num_episodes=2,
+)
+
+# ─── Step 6: Training loop ─────────────────────────────────
+num_iterations = 5
+
+print("Starting PPO training on Blackjack...")
+for iteration in range(num_iterations):
+    replay_buffer.clear()
+    train_driver.run()
+    experience = replay_buffer.gather_all()
+    try:
+        train_loss = ppo.train(experience).loss
+    except TypeError:
+        # TF 2.19 + TF-Agents 0.19 DictWrapper tracing quirk
+        train_loss = ppo._train(experience, weights=None).loss
+    avg_return = float(train_metrics[0].result())
+    print(f"Iteration {iteration+1:4d} | "
+          f"Loss: {float(train_loss):.4f} | "
+          f"Avg Return: {avg_return:.3f}")
+    train_metrics[0].reset()
+
+print("Training complete!")
+```
+
+### Connecting to SacAgent
+
+For environments with continuous action spaces, SAC is the go-to algorithm:
+
+```{python}
+#| label: code-custom-env-sac
+#| eval: true
+"""
+Train a SAC agent on a continuous control environment.
+"""
+
+import tensorflow as tf
+import numpy as np
+
+from tf_agents.environments import py_environment, tf_py_environment
+from tf_agents.trajectories import time_step as ts
+from tf_agents.specs import BoundedArraySpec
+from tf_agents.networks import actor_distribution_network
+from tf_agents.agents.ddpg import critic_network
+from tf_agents.agents.sac import sac_agent
+
+
+class ContinuousTargetEnv(py_environment.PyEnvironment):
+    """1D continuous control: move toward a fixed target in [-1, 1]."""
+
+    def __init__(self, max_steps=20):
+        super().__init__()
+        self._max_steps = max_steps
+        self._action_spec = BoundedArraySpec(
+            shape=(1,), dtype=np.float32, minimum=-1.0, maximum=1.0, name='action'
+        )
+        self._observation_spec = BoundedArraySpec(
+            shape=(1,), dtype=np.float32, minimum=-1.0, maximum=1.0, name='observation'
+        )
+        self._state = np.array([0.0], dtype=np.float32)
+        self._step_count = 0
+
+    def action_spec(self):
+        return self._action_spec
+
+    def observation_spec(self):
+        return self._observation_spec
+
+    def _reset(self):
+        self._state = np.array([0.0], dtype=np.float32)
+        self._step_count = 0
+        return ts.restart(self._state.copy())
+
+    def _step(self, action):
+        action = np.clip(np.asarray(action, dtype=np.float32), -1.0, 1.0)
+        self._state = np.clip(self._state + 0.1 * action, -1.0, 1.0).astype(np.float32)
+        reward = float(-np.abs(self._state[0] - 0.5))  # target at 0.5
+        self._step_count += 1
+        if self._step_count >= self._max_steps:
+            return ts.termination(self._state.copy(), reward)
+        return ts.transition(self._state.copy(), reward)
+
+
+py_env = ContinuousTargetEnv()
+tf_env = tf_py_environment.TFPyEnvironment(py_env)
+
+# ─── Networks ──────────────────────────────────────────────
+actor_net = actor_distribution_network.ActorDistributionNetwork(
+    tf_env.observation_spec(),
+    tf_env.action_spec(),
+    fc_layer_params=(64, 64),
+)
+
+critic_net = critic_network.CriticNetwork(
+    (tf_env.observation_spec(), tf_env.action_spec()),
+    observation_fc_layer_params=(64, 64),
+    action_fc_layer_params=(64,),
+    joint_fc_layer_params=(64, 64),
+)
+
+# ─── Agent (TF-Agents SAC has no separate value_network) ───
+optimizer = tf.keras.optimizers.Adam(learning_rate=3e-4)
+train_step_counter = tf.Variable(0)
+
+sac = sac_agent.SacAgent(
+    time_step_spec=tf_env.time_step_spec(),
+    action_spec=tf_env.action_spec(),
+    actor_network=actor_net,
+    critic_network=critic_net,
+    critic_optimizer=optimizer,
+    actor_optimizer=optimizer,
+    alpha_optimizer=optimizer,
+    target_update_tau=0.005,
+    target_update_period=1,
+    train_step_counter=train_step_counter,
+    gamma=0.99,
+)
+sac.initialize()
+print(f"SAC agent ready. Action spec: {tf_env.action_spec()}")
+```
+
+### The Full Pipeline: Custom Env to Trained Agent
+
+Let's visualize the complete data flow from your custom environment to a trained agent:
+
+```
+┌──────────────────────────────────────────────────────────────────┐
+│                    CUSTOM ENVIRONMENT                             │
+│                                                                   │
+│  PyEnvironment (your code)                                        │
+│  ├── __init__: define specs, initialize state                    │
+│  ├── _reset(): reset state, return ts.restart(observation)       │
+│  └── _step(action): apply action, return ts.transition/termination│
+│                                                                   │
+│  ↓ wrapped by                                                     │
+│                                                                   │
+│  TFPyEnvironment (tf.py_function bridge)                         │
+│  ├── Converts NumPy ↔ TensorFlow tensors                         │
+│  └── Adds batch dimension                                         │
+└──────────────────────────┬───────────────────────────────────────┘
+                           │
+                           ▼
+┌──────────────────────────────────────────────────────────────────┐
+│                    DATA COLLECTION                                │
+│                                                                   │
+│  Driver (DynamicStepDriver / DynamicEpisodeDriver)               │
+│  ├── Runs collect_policy in the environment                      │
+│  ├── Calls observers with each trajectory                        │
+│  └── Observers: replay_buffer.add_batch + metrics                │
+│                                                                   │
+│  Replay Buffer (TFUniformReplayBuffer)                           │
+│  ├── Stores trajectories (s, a, r, s', done)                     │
+│  └── as_dataset() → tf.data.Dataset for sampling                 │
+└──────────────────────────┬───────────────────────────────────────┘
+                           │
+                           ▼
+┌──────────────────────────────────────────────────────────────────┐
+│                    TRAINING                                       │
+│                                                                   │
+│  Agent (DqnAgent / PPOAgent / SacAgent)                          │
+│  ├── Samples batch from replay buffer                            │
+│  ├── Computes loss (TD error / policy gradient / SAC loss)       │
+│  ├── Computes gradients via tf.GradientTape                      │
+│  └── Applies gradients via optimizer                             │
+│                                                                   │
+│  Networks (QNetwork / ActorDistributionNetwork / CriticNetwork)  │
+│  ├── Read observation_spec to size input layers                  │
+│  ├── Read action_spec to size output layers                      │
+│  └── Updated by agent.train()                                    │
+└──────────────────────────┬───────────────────────────────────────┘
+                           │
+                           ▼
+┌──────────────────────────────────────────────────────────────────┐
+│                    EVALUATION                                     │
+│                                                                   │
+│  agent.policy (greedy / deterministic)                           │
+│  ├── Runs in a separate evaluation environment                   │
+│  ├── Metrics track average return, episode length                │
+│  └── Results logged / plotted / checkpointed                     │
+└──────────────────────────────────────────────────────────────────┘
+```
+
+: Complete pipeline from custom environment to trained agent {#tbl-full-pipeline}
+
+**Analogy**: The full pipeline is like a **restaurant kitchen**. Your custom environment is the farm that grows the ingredients. The driver is the waiter who takes orders and brings food to the table. The replay buffer is the pantry where ingredients are stored. The agent is the chef who combines ingredients into dishes. The networks are the recipes the chef follows. The metrics are the food critic who tastes and rates each dish.
+
+---
+
+## 11.9 Parallel Environments
+
+### ParallelPyEnvironment for Collecting from Multiple Instances
+
+When training on a single environment, the agent collects one trajectory per step. This is slow — especially for environments where each step is computationally expensive. `ParallelPyEnvironment` runs multiple copies of your environment simultaneously, collecting a batch of trajectories per step.
+
+```{python}
+#| label: code-parallel-py-env
+#| eval: true
+from tf_agents.environments import (
+    parallel_py_environment,
+    batched_py_environment,
+    tf_py_environment,
+)
+
+def create_env():
+    return InventoryManagementEnv(seed=None)  # Each env gets its own seed
+
+# Production API:
+#   ParallelPyEnvironment(env_constructors=[create_env] * 4, flatten=False)
+# Custom classes defined in-notebook often cannot be pickled by multiprocessing
+# workers, so this cell uses BatchedPyEnvironment for a local batching demo.
+_ = parallel_py_environment.ParallelPyEnvironment  # keep import intentional
+parallel_env = batched_py_environment.BatchedPyEnvironment(
+    envs=[create_env() for _ in range(4)],
+    multithreading=False,
+)
+print("Using BatchedPyEnvironment (local stand-in for ParallelPyEnvironment)")
+
+tf_env = tf_py_environment.TFPyEnvironment(parallel_env)
+print(f"Batch size: {tf_env.batch_size}")  # 4
+```
+
+**Analogy**: A single environment is like **one student practicing piano**. Parallel environments are like a **music school with 20 students** all practicing simultaneously. The teacher (the agent) learns from all of them at once, seeing 20x the mistakes, 20x the successes, and 20x the variety of situations.
+
+### Why Parallel Collection Matters for Sample Efficiency
+
+| Metric | Single Environment | 4 Parallel Environments |
+|--------|-------------------|------------------------|
+| Steps per driver.run() | 1 | 4 |
+| Data diversity per step | 1 trajectory | 4 trajectories from different states |
+| Wall-clock time per step | T | ~T (runs in parallel) |
+| Effective sample rate | 1x | 4x |
+
+: Single vs. parallel environment comparison {#tbl-parallel-comparison}
+
+Parallel collection improves sample efficiency in two ways:
+
+1. **More data per wall-clock second**: Four environments produce four transitions in roughly the same time as one.
+2. **More diverse data**: Each environment is in a different state, so the agent sees a wider variety of situations per training batch. This reduces overfitting to a single trajectory.
+
+::: {.callout-note}
+## Key Insight: Parallel Environments Don't Change the Algorithm
+
+The RL algorithm (DQN, PPO, SAC) is the same whether you use one environment or a hundred. Parallel environments only change the **data collection rate**. The agent still computes the same loss, takes the same gradient steps, and follows the same learning dynamics. It just gets more data to learn from.
+:::
+
+### Batched TimeSteps and Trajectories
+
+When you use parallel environments, the batch dimension reflects the number of environments:
+
+```{python}
+#| label: code-batched-timesteps
+#| eval: true
+import tensorflow as tf
+from tf_agents.environments import tf_py_environment
+
+# Reuse parallel_env from the previous cell
+tf_env = tf_py_environment.TFPyEnvironment(parallel_env)
+
+time_step = tf_env.reset()
+print(f"Observation shape: {time_step.observation.shape}")
+# (4, 2) — 4 environments, 2 observation features each
+
+# Actions must also be batched
+actions = tf.constant([5, 10, 3, 15], dtype=tf.int32)
+time_step = tf_env.step(actions)
+print(f"Reward shape: {time_step.reward.shape}")
+# (4,) — one reward per environment
+```
+
+The replay buffer's `batch_size` must match the number of parallel environments:
+
+```{python}
+#| label: code-parallel-replay-buffer
+#| eval: true
+from tf_agents.replay_buffers import tf_uniform_replay_buffer
+
+num_parallel = 4
+
+replay_buffer = tf_uniform_replay_buffer.TFUniformReplayBuffer(
+    data_spec=dqn.collect_data_spec,
+    batch_size=num_parallel,  # Must match number of parallel envs
+    max_length=2000,
+)
+print(f"Replay buffer batch_size: {num_parallel}")
+```
+
+And the driver's `num_steps` collects `num_steps * num_parallel` total transitions:
+
+```{python}
+#| label: code-parallel-driver
+#| eval: true
+from tf_agents.drivers import dynamic_step_driver
+from tf_agents.metrics import tf_metrics
+
+train_metrics = [
+    tf_metrics.AverageReturnMetric(batch_size=num_parallel),
+]
+
+collect_driver = dynamic_step_driver.DynamicStepDriver(
+    tf_env,
+    dqn.collect_policy,
+    observers=[replay_buffer.add_batch] + train_metrics,
+    num_steps=16,  # Collects 16 * 4 = 64 total transitions
+)
+print("Parallel collect driver ready.")
+```
+
+### Complete Parallel Training Example
+
+Here's the inventory management environment with parallel collection:
+
+```{python}
+#| label: code-parallel-training-full
+#| eval: true
+"""
+Train DQN on Inventory Management with 4 parallel environments.
+"""
+
+import tensorflow as tf
+import numpy as np
+
+from tf_agents.environments import (
+    parallel_py_environment,
+    batched_py_environment,
+    tf_py_environment,
+)
+from tf_agents.networks import q_network
+from tf_agents.agents.dqn import dqn_agent
+from tf_agents.replay_buffers import tf_uniform_replay_buffer
+from tf_agents.policies import random_tf_policy
+from tf_agents.metrics import tf_metrics
+from tf_agents.trajectories import trajectory
+from tf_agents.utils import common
+
+# ─── Configuration ───────────────────────────────────────────
+num_parallel_envs = 4
+max_inventory = 100
+max_order = 20
+episode_length = 30
+
+# ─── Step 1: Create parallel environments ────────────────────
+def create_env():
+    return InventoryManagementEnv(
+        max_inventory=max_inventory,
+        max_order=max_order,
+        episode_length=episode_length,
+        seed=None,  # Each env gets a different random seed
+    )
+
+# Production API: ParallelPyEnvironment(env_constructors=[create_env] * n, flatten=False)
+# Use BatchedPyEnvironment here so in-notebook custom envs run without pickling.
+_ = parallel_py_environment.ParallelPyEnvironment
+parallel_py_env = batched_py_environment.BatchedPyEnvironment(
+    envs=[create_env() for _ in range(num_parallel_envs)],
+    multithreading=False,
+)
+
+tf_env = tf_py_environment.TFPyEnvironment(parallel_py_env)
+print(f"Batch size: {tf_env.batch_size}")  # 4
+
+# ─── Step 2: Build the Q-network ─────────────────────────────
+q_net = q_network.QNetwork(
+    tf_env.observation_spec(),
+    tf_env.action_spec(),
+    fc_layer_params=(64, 64),
+)
+
+# ─── Step 3: Create the DQN agent ────────────────────────────
+optimizer = tf.keras.optimizers.Adam(learning_rate=1e-3)
+train_step_counter = tf.Variable(0)
+
+dqn = dqn_agent.DqnAgent(
+    time_step_spec=tf_env.time_step_spec(),
+    action_spec=tf_env.action_spec(),
+    q_network=q_net,
+    optimizer=optimizer,
+    td_errors_loss_fn=common.element_wise_squared_loss,
+    train_step_counter=train_step_counter,
+    gamma=0.99,
+    target_update_tau=0.05,
+    target_update_period=100,
+    epsilon_greedy=0.1,
+)
+dqn.initialize()
+
+# ─── Step 4: Replay buffer (batch_size = num_parallel_envs) ──
+replay_buffer = tf_uniform_replay_buffer.TFUniformReplayBuffer(
+    data_spec=dqn.collect_data_spec,
+    batch_size=num_parallel_envs,
+    max_length=1000,
+)
+
+# ─── Step 5: Metrics ─────────────────────────────────────────
+train_metrics = [
+    tf_metrics.AverageReturnMetric(batch_size=num_parallel_envs),
+]
+
+def collect_steps(env, policy, buffer, metrics, num_steps, time_step=None):
+    """Manual collect: num_steps transitions × batch_size envs."""
+    if time_step is None:
+        time_step = env.reset()
+    for _ in range(num_steps):
+        action_step = policy.action(time_step)
+        next_time_step = env.step(action_step.action)
+        traj = trajectory.from_transition(time_step, action_step, next_time_step)
+        buffer.add_batch(traj)
+        for metric in metrics:
+            metric(traj)
+        time_step = next_time_step
+    return time_step
+
+# ─── Step 6: Seed buffer (16 steps × 4 envs) ─────────────────
+random_policy = random_tf_policy.RandomTFPolicy(
+    time_step_spec=tf_env.time_step_spec(),
+    action_spec=tf_env.action_spec(),
+)
+time_step = collect_steps(
+    tf_env, random_policy, replay_buffer, [], num_steps=16)
+
+# ─── Step 7: Training loop ───────────────────────────────────
+num_iterations = 5
+
+print("Starting parallel DQN training...")
+for iteration in range(num_iterations):
+    time_step = collect_steps(
+        tf_env, dqn.collect_policy, replay_buffer, train_metrics,
+        num_steps=8, time_step=time_step)
+    experience, _ = replay_buffer.get_next(sample_batch_size=16, num_steps=2)
+    train_loss = dqn.train(experience).loss
+    print(f"Iteration {iteration:4d} | Loss: {float(train_loss):.4f}")
+
+print("Training complete!")
+```
+
+### How Many Parallel Environments?
+
+| Scenario | Recommended Count | Reasoning |
+|----------|------------------|-----------|
+| Simple environments (CartPole, GridWorld) | 4-8 | Fast enough that overhead matters |
+| Medium environments (Atari, custom games) | 8-32 | Good balance of speed and diversity |
+| Complex environments (physics sims, robotics) | 2-8 | Each step is expensive, so fewer parallel copies |
+| Production systems | 64-256+ | Maximize GPU utilization |
+
+: Recommended parallel environment counts {#tbl-parallel-counts}
+
+::: {.callout-warning}
+## Common Pitfall: Parallel Environment Memory Usage
+
+Each parallel environment runs in its own Python process (via `multiprocessing`). This means each copy has its own memory footprint. If your environment loads large models or datasets, 32 parallel copies could exhaust your RAM. For memory-heavy environments, consider using `threading` instead of `multiprocessing` by setting `multiprocessing=False` in `ParallelPyEnvironment`, or reduce the parallel count.
+:::
+
+---
+
+## Chapter Summary
+
+Let's recap what you've learned about building custom environments with TF-Agents:
+
+| # | Concept | Key Takeaway |
+|---|---------|-------------|
+| 1 | **PyEnvironment base class** | Subclass it and implement four methods: `action_spec()`, `observation_spec()`, `_reset()`, `_step(action)` |
+| 2 | **TimeStep** | The universal data structure with four fields: `step_type`, `reward`, `discount`, `observation` |
+| 3 | **Step types** | FIRST (episode start), MID (continuing), LAST (episode end) — use `ts.restart()`, `ts.transition()`, `ts.termination()` |
+| 4 | **Specs** | `ArraySpec` and `BoundedArraySpec` define the contract between environment and agent — get them right or everything breaks |
+| 5 | **TFPyEnvironment** | Wraps PyEnvironment for TensorFlow graph execution using `tf.py_function` |
+| 6 | **Wrappers** | Decorator pattern for adding functionality: `TimeLimit`, `RunStats`, `ActionClip`, and custom wrappers |
+| 7 | **Validation** | Use `validate_py_environment()` and random action testing before connecting to agents |
+| 8 | **Agent integration** | The same pipeline works for any custom env: env → TFPyEnvironment → network → agent → driver → replay buffer |
+| 9 | **Parallel environments** | `ParallelPyEnvironment` runs multiple copies for faster, more diverse data collection |
+
+: Chapter 11 summary {#tbl-chapter-summary}
+
+### The Custom Environment Checklist
+
+Before connecting your environment to an agent, verify:
+
+1. **Specs match**: `observation_spec().shape` matches the shape of observations returned by `_reset()` and `_step()`.
+2. **Actions are bounded**: `action_spec()` has correct `minimum` and `maximum` values.
+3. **Episodes terminate**: Every episode eventually ends (via natural logic or `TimeLimit` wrapper).
+4. **Rewards are present**: Every MID and LAST step has a non-None reward.
+5. **Dtypes are correct**: Observations are `np.float32`, actions match the spec dtype.
+6. **State resets cleanly**: `_reset()` initializes ALL internal state variables.
+7. **Validation passes**: `utils.validate_py_environment(env, num_episodes=5)` runs without errors.
+
+### The Big Picture
+
+**Analogy**: Building a custom environment is like **designing a board game**. You define the board (observation space), the rules (state transitions), the moves (action space), and the scoring (reward function). Once the game is designed, you hand it to a player (the agent) and watch them learn to play. The agent doesn't know the rules — it discovers them through experience. Your job is to make the game well-designed: clear rules, meaningful choices, and a scoring system that rewards good play.
+
+The environment is where your domain expertise lives. No library can provide `suite_gym.load('your_unique_problem')`. But with TF-Agents' `PyEnvironment` framework, you can build any environment you need, validate it, wrap it, parallelize it, and plug it into any agent. The framework handles the plumbing; you provide the world.
+
+---
+
+## Exercises
+
+1. **Inventory environment extension**: Add a lead time parameter to the inventory environment — orders placed today arrive after `lead_time` days. How does this change the observation space and the agent's optimal strategy?
+
+2. **Blackjack with card counting**: Extend the Blackjack environment to track which cards have been dealt. Add the running count to the observation. Can the agent learn basic card counting strategy?
+
+3. **Custom wrapper**: Build a `RewardClippingWrapper` that clips rewards to `[-1, 1]`. Apply it to the inventory environment and compare training results with and without clipping.
+
+4. **Multi-agent environment**: Design a two-player game environment (e.g., Tic-Tac-Toe) where the agent plays against a fixed-strategy opponent. What does the observation space look like?
+
+5. **Parallel training benchmark**: Train DQN on the inventory environment with 1, 2, 4, 8, and 16 parallel environments. Measure wall-clock time to reach a target average return. Plot speedup vs. parallel count.
+
+6. **Observation ablation**: Remove one feature from the inventory environment's observation (e.g., remove `day_of_week`). How much does this hurt performance? This tells you which observations carry the most information.
+
+7. **Reward function experiment**: Modify the inventory environment's reward to only include revenue (no costs). What strategy does the agent learn? Then try only costs (no revenue). What happens?
+
+---
+
+## References
+
+- Brockman, G., et al. (2016). "OpenAI Gym." *arXiv preprint arXiv:1606.01540*.
+- Towers, M., et al. (2023). "Gymnasium: A Standard Interface for Reinforcement Learning Environments." *arXiv preprint arXiv:2307.04953*.
+- Guo, X., Singh, S., Lee, H., Lewis, R.L., and Wang, X. (2014). "Deep Learning for Real-Time Atari Game Play Using Offline Monte-Carlo Tree Search Planning." *NeurIPS*.
+- Tassa, Y., et al. (2020). "dm_control: Software and Tasks for Continuous Control." *arXiv preprint arXiv:2006.12983*.
+- Sutton, R.S. and Barto, A.G. (2018). *Reinforcement Learning: An Introduction*. MIT Press, Chapter 3 (Finite Markov Decision Processes).

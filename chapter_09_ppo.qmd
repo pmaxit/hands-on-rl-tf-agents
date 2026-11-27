@@ -1,0 +1,2569 @@
+---
+title: "Chapter 9: Proximal Policy Optimization (PPO) with TF-Agents"
+author: "Hands-On Reinforcement Learning with TF-Agents"
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    number-sections: true
+  pdf:
+    documentclass: report
+    number-sections: true
+---
+
+# Proximal Policy Optimization (PPO) with TF-Agents
+
+> *"The secret of change is to focus all your energy not on fighting the old, but on building the new."* — Socrates (via Dan Millman)
+
+In the previous chapter, we explored Actor-Critic methods (A2C) and saw how combining a policy with a value function gives us low-variance, immediate feedback at every timestep. But A2C has a fundamental limitation: it uses each batch of data exactly once, then throws it away. This is sample inefficient.
+
+What if we could safely reuse the same data multiple times? What if we could take several gradient steps per batch of collected experience, without destroying the policy in the process?
+
+Enter **Proximal Policy Optimization (PPO)**, the most widely used on-policy reinforcement learning algorithm in both research and industry. PPO solves the data reuse problem with an elegant idea: **clip the policy update** so that each gradient step stays "close" to the previous policy. This allows multiple training epochs on the same data — dramatically improving sample efficiency while maintaining stability.
+
+In this chapter, we will build PPO agents **exclusively using TF-Agents components**. No from-scratch implementations here — we'll use the library's `PPOAgent`, `ActorDistributionNetwork`, `ValueNetwork`, `DynamicEpisodeDriver`, replay buffers, metrics, and the full TF-Agents training infrastructure. By the end, you'll know how to assemble a production-ready PPO pipeline using the same tools that power real-world RL systems.
+
+::: {.callout-note}
+## What You'll Learn
+
+By the end of this chapter, you will understand:
+
+- Why PPO clips policy updates and how the clipped surrogate objective prevents destructive changes
+- How to construct and configure `ppo_agent.PPOAgent` with every important parameter
+- How `ActorDistributionNetwork` and `ValueNetwork` work together in the TF-Agents PPO pipeline
+- How to configure replay buffers for on-policy PPO training
+- How `DynamicEpisodeDriver` automates data collection with the observer pattern
+- How `agent.train()` handles multi-epoch PPO updates internally
+- How TF-Agents computes Generalized Advantage Estimation (GAE)
+- How to evaluate PPO agents with `tf_metrics` and `metric_utils`
+- How to build complete end-to-end PPO pipelines for discrete and continuous environments
+- How to checkpoint, export policies, integrate TensorBoard, and collect data in parallel
+:::
+
+---
+
+## 9.1 Why PPO? {#sec-why-ppo}
+
+### The Most Widely Used On-Policy RL Algorithm
+
+If you were to walk into any RL lab, startup, or research group today and ask "which algorithm should I start with?", the answer would almost certainly be PPO. Introduced by Schulman et al. in 2017, PPO has become the default choice for on-policy reinforcement learning because it hits a rare sweet spot:
+
+| Property | Why It Matters |
+|----------|---------------|
+| **Stability** | Clipping prevents catastrophic policy updates that plague vanilla policy gradient |
+| **Sample efficiency** | Multiple epochs per batch reduce data collection costs |
+| **Simplicity** | No second-order optimization, no complex trust region math — just clipping |
+| **Versatility** | Works well across discrete and continuous action spaces |
+
+PPO has powered some of the most impressive RL achievements: OpenAI's Dota 5 bot, robotic hand dexterity, and countless game-playing agents. It's the algorithm you reach for when you need something that *just works*.
+
+### Why Clipping Prevents Destructive Updates
+
+To understand why clipping matters, imagine training a policy gradient agent on CartPole. The agent has just learned that pushing right is good when the pole leans right. The gradient says: "increase the probability of 'push right' from 60% to 95%." The optimizer takes a big step. Now the policy assigns near-zero probability to "push left."
+
+But what if the pole is actually leaning left in the next state? The policy can't push left anymore — it has forgotten how. This is called **policy collapse**, and it's a common failure mode in vanilla policy gradient methods.
+
+::: {.callout-note}
+## Key Insight: The Trust Region Analogy
+
+Imagine you're navigating through dense fog. You have a compass that points roughly toward your destination, but it's noisy.
+
+**Without clipping:** You take a huge step in the compass direction. If the compass is wrong (due to noisy gradients), you might walk off a cliff. Once you're off the path, you can't find your way back.
+
+**With clipping:** You take a small, bounded step. You check your surroundings, re-evaluate, and take another small step. You reach the destination more slowly, but you never fall off any cliffs.
+
+The clipping range $\epsilon$ controls your step size. Smaller $\epsilon$ = more cautious = more stable but slower. Larger $\epsilon$ = more aggressive = faster but riskier.
+:::
+
+PPO's clipping mechanism constrains the **probability ratio** between the new and old policy:
+
+$$r_t(\theta) = \frac{\pi_\theta(a_t | s_t)}{\pi_{\theta_{\text{old}}}(a_t | s_t)}$$
+
+This ratio is clipped to $[1-\epsilon, 1+\epsilon]$ (typically $[0.8, 1.2]$), meaning the new policy can never be more than 20% different from the old policy for any action. This is the "proximal" in PPO — the new policy stays *close to* the old one.
+
+### PPO's Stability and Sample Efficiency
+
+PPO achieves its sample efficiency through **multiple training epochs** on the same batch of data. While vanilla policy gradient methods (REINFORCE, A2C) use each batch exactly once, PPO safely reuses the data for 3-4 gradient steps. Because each step is constrained by clipping, the importance sampling correction (the probability ratio) remains accurate across multiple epochs.
+
+| Algorithm | Gradient Steps per Batch | Sample Efficiency |
+|-----------|------------------------|-------------------|
+| REINFORCE | 1 | Low |
+| A2C | 1 | Medium |
+| **PPO** | **3-4** | **High** |
+
+This means PPO gets more learning out of each environment interaction — a critical advantage when each step is expensive (e.g., robot control, physics simulation).
+
+---
+
+## 9.2 TF-Agents PPOAgent {#sec-ppo-agent}
+
+TF-Agents provides a production-ready PPO implementation through `tf_agents.agents.ppo.ppo_agent.PPOAgent`. This is the centerpiece of the chapter — every other component we discuss feeds into this agent.
+
+### The PPOAgent Constructor Explained {#sec-ppo-constructor}
+
+Let's look at the full constructor signature and understand every parameter:
+
+```{python}
+#| label: code-ppo-agent-constructor
+#| eval: true
+# TF-Agents / NumPy 2.x compatibility helpers
+import os
+os.environ.setdefault('TF_CPP_MIN_LOG_LEVEL', '2')
+os.environ.setdefault('TF_USE_LEGACY_KERAS', '1')
+import numpy as np
+_orig_unique = np.unique
+def _unique_compat(ar, *args, **kwargs):
+    out = _orig_unique(ar, *args, **kwargs)
+    if isinstance(out, np.ndarray) and out.ndim >= 1 and out.size >= 1:
+        class _Compat(np.ndarray):
+            def __int__(self):
+                return int(np.asarray(self).reshape(-1)[0])
+        return np.asarray(out).view(_Compat)
+    return out
+np.unique = _unique_compat
+
+import tensorflow as tf
+from tf_agents.environments import suite_gym
+from tf_agents.environments import tf_py_environment
+from tf_agents.networks import actor_distribution_network
+from tf_agents.networks import value_network
+from tf_agents.agents.ppo import ppo_agent
+
+# Create environment and networks for the constructor demo
+train_py_env = suite_gym.load('CartPole-v1')
+train_env = tf_py_environment.TFPyEnvironment(train_py_env)
+
+actor_net = actor_distribution_network.ActorDistributionNetwork(
+    train_env.observation_spec(),
+    train_env.action_spec(),
+    fc_layer_params=(64, 64),
+)
+
+value_net = value_network.ValueNetwork(
+    train_env.observation_spec(),
+    fc_layer_params=(64, 64),
+)
+
+optimizer = tf.keras.optimizers.Adam(learning_rate=3e-4)
+train_step_counter = tf.Variable(0)
+
+agent = ppo_agent.PPOAgent(
+    train_env.time_step_spec(),
+    train_env.action_spec(),
+    optimizer=optimizer,
+    actor_net=actor_net,
+    value_net=value_net,
+    num_epochs=4,
+    value_pred_loss_coef=0.5,
+    entropy_regularization=0.0,
+    importance_ratio_clipping=0.2,
+    gradient_clipping=0.5,
+    use_gae=True,
+    use_td_lambda_return=True,
+    lambda_value=0.95,
+    normalize_rewards=False,
+    normalize_observations=False,
+    discount_factor=0.99,
+    train_step_counter=train_step_counter,
+    debug_summaries=False,
+    summarize_grads_and_vars=False,
+    compute_value_and_advantage_in_train=True,
+    update_normalizers_in_train=True,
+)
+agent.initialize()
+print("PPOAgent constructed and initialized")
+```
+
+Let's walk through each parameter in detail.
+
+### Core Parameters {#sec-ppo-core-params}
+
+**`time_step_spec`** and **`action_spec`**: These define the structure of the environment's observations and actions. You get them from the TF-Agents environment via `env.time_step_spec()` and `env.action_spec()`. The agent uses these specs to build compatible networks and validate data shapes.
+
+**`optimizer`**: The optimizer used for gradient descent. PPO works well with Adam at a learning rate of 3e-4. TF-Agents accepts any `tf.keras.optimizers.Optimizer`.
+
+**`actor_net`**: The policy network. Must be a TF-Agents `Network` subclass that takes a `TimeStep` and outputs a `PolicyStep` containing a TensorFlow Probability distribution over actions. Typically `ActorDistributionNetwork`.
+
+**`value_net`**: The value function network. Must be a `Network` subclass that takes a `TimeStep` and outputs a scalar value estimate. Typically `ValueNetwork`.
+
+### Training Control Parameters {#sec-ppo-training-params}
+
+**`num_epochs`** (default: 1): The number of PPO training epochs per call to `agent.train()`. This is the single most important parameter for sample efficiency.
+
+::: {.callout-note}
+## How It Works: num_epochs
+
+When you call `agent.train(experience)`, TF-Agents internally:
+
+1. Computes advantages and returns from the experience (if `compute_value_and_advantage_in_train=True`)
+2. Shuffles the experience data
+3. For each of `num_epochs`:
+   - Computes the probability ratio between the current policy and the policy that collected the data
+   - Computes the clipped surrogate loss
+   - Takes one gradient step
+   - Repeats for all mini-batches
+
+Setting `num_epochs=4` means the same batch of experience is used for 4 gradient steps. The clipping mechanism ensures the policy doesn't drift too far from the data-collection policy during these repeated updates.
+:::
+
+**`value_pred_loss_coef`** (default: 0.5): The coefficient applied to the value prediction loss in the total loss. The total PPO loss is:
+
+$$L = L_{\text{policy}} + c_v \cdot L_{\text{value}} - c_e \cdot H(\pi)$$
+
+Where $c_v$ is `value_pred_loss_coef` and $c_e$ is `entropy_regularization`. A typical value of 0.5 balances the value function learning against the policy gradient.
+
+**`entropy_regularization`** (default: 0.0): The coefficient for the entropy bonus added to the loss. Entropy measures how "spread out" the policy distribution is. By adding entropy to the loss (which we're minimizing), we effectively *maximize* entropy during training — encouraging exploration.
+
+::: {.callout-tip}
+## Pro Tip: Entropy Regularization
+
+Start with `entropy_regularization=0.01` for discrete action spaces. For continuous actions, use smaller values like 0.001. If your agent converges too quickly to a deterministic policy and stops exploring, increase this value. If the agent never converges and keeps exploring randomly, decrease it.
+:::
+
+### Clipping and Stability Parameters {#sec-ppo-clipping-params}
+
+**`importance_ratio_clipping`** (default: 0.2): The $\epsilon$ parameter in the PPO clipping mechanism. This is the clipping range — the new policy's probability ratio is clipped to $[1-\epsilon, 1+\epsilon]$.
+
+::: {.callout-note}
+## How It Works: importance_ratio_clipping
+
+The clipped surrogate objective is:
+
+$$L^{\text{CLIP}} = -\mathbb{E}[\min(r_t(\theta) \cdot A_t,\ \text{clip}(r_t(\theta), 1-\epsilon, 1+\epsilon) \cdot A_t)]$$
+
+With `importance_ratio_clipping=0.2`:
+- If the ratio $r_t(\theta) = 1.3$ (policy increased action probability by 30%), it gets clipped to 1.2
+- If the ratio $r_t(\theta) = 0.7$ (policy decreased action probability by 30%), it gets clipped to 0.8
+- If the ratio is within $[0.8, 1.2]$, no clipping occurs
+
+The `min` operation ensures that:
+- For positive advantages: the policy can't increase probability by more than $1+\epsilon$
+- For negative advantages: the policy can freely decrease probability (clipping doesn't restrict this direction)
+:::
+
+**`gradient_clipping`** (default: 0.5): The maximum global norm of gradients before they are applied. This is a safety net that prevents any single update from being too large.
+
+::: {.callout-note}
+## How It Works: gradient_clipping
+
+After computing gradients for all trainable variables, TF-Agents applies:
+
+```python
+grads, global_norm = tf.clip_by_global_norm(grads, gradient_clipping)
+```
+
+This rescales all gradients proportionally so that their combined L2 norm equals `gradient_clipping`. If the original norm is already below the threshold, gradients are unchanged.
+
+Think of it as a seatbelt: the clipping mechanism is the primary safety feature, but gradient clipping catches edge cases where the primary mechanism isn't enough.
+:::
+
+### GAE and Return Parameters {#sec-ppo-gae-params}
+
+**`use_gae`** (default: True): Whether to use Generalized Advantage Estimation. When True, TF-Agents computes GAE advantages internally during training.
+
+**`use_td_lambda_return`** (default: True): Whether to use $\lambda$-returns for the value function target. When True, the value function is trained to predict $\lambda$-returns rather than simple TD targets.
+
+**`lambd`** (default: 0.95): The $\lambda$ parameter for GAE and $\lambda$-returns. Controls the bias-variance tradeoff.
+
+::: {.callout-note}
+## How It Works: GAE in TF-Agents
+
+When `use_gae=True` and `use_td_lambda_return=True`, TF-Agents computes:
+
+1. **TD errors**: $\delta_t = r_t + \gamma V(s_{t+1}) - V(s_t)$
+2. **GAE advantages**: $\hat{A}_t = \delta_t + (\gamma\lambda)\delta_{t+1} + (\gamma\lambda)^2\delta_{t+2} + \cdots$
+3. **$\lambda$-returns**: $V_t^{\lambda} = \hat{A}_t + V(s_t)$
+
+The value function is trained to predict the $\lambda$-returns, and the policy is updated using the GAE advantages. Both use the same $\lambda$ parameter, ensuring consistency.
+:::
+
+**`normalize_rewards`** (default: False): Whether to normalize rewards to have zero mean and unit variance before computing advantages. This helps in environments with varying reward scales.
+
+**`gamma`** (default: 0.99): The discount factor for future rewards. Controls how far-sighted the agent is.
+
+### Additional Parameters {#sec-ppo-additional-params}
+
+**`normalize_observations`** (default: False): Whether to normalize observations to have zero mean and unit variance. Useful when observation scales vary widely.
+
+**`compute_value_and_advantage_in_train`** (default: True): When True, TF-Agents computes value predictions and GAE advantages inside `train()`. When False, you must pre-compute them before calling `train()`.
+
+**`update_normalizers_in_train`** (default: True): When True, observation and reward normalizers are updated during training.
+
+**`debug_summaries`** and **`summarize_grads_and_vars`**: Enable TensorBoard logging for debugging and monitoring.
+
+---
+
+## 9.3 TF-Agents Networks for PPO {#sec-ppo-networks}
+
+PPO requires two networks: an **actor** (policy) and a **critic** (value function). TF-Agents provides dedicated network classes for both.
+
+### ActorDistributionNetwork {#sec-actor-distribution-network}
+
+The `ActorDistributionNetwork` is TF-Agents' standard policy network. It takes observations as input and outputs a TensorFlow Probability distribution over actions.
+
+```{python}
+#| label: code-actor-distribution-network
+#| eval: true
+import tensorflow as tf
+from tf_agents.networks import actor_distribution_network
+from tf_agents.environments import suite_gym
+from tf_agents.environments import tf_py_environment
+
+if 'train_env' not in globals():
+    train_py_env = suite_gym.load('CartPole-v1')
+    train_env = tf_py_environment.TFPyEnvironment(train_py_env)
+
+actor_net = actor_distribution_network.ActorDistributionNetwork(
+    train_env.observation_spec(),
+    train_env.action_spec(),
+    fc_layer_params=(64, 64),
+    activation_fn=tf.keras.activations.tanh,
+)
+print(f"Actor network: {actor_net}")
+```
+
+::: {.callout-note}
+## How It Works: ActorDistributionNetwork
+
+The `ActorDistributionNetwork` builds a neural network with these components:
+
+1. **Input layer**: Accepts observations matching the `observation_spec`
+2. **Fully connected layers**: The `fc_layer_params` tuple defines the hidden layer sizes. `(64, 64)` means two hidden layers with 64 neurons each.
+3. **Activation function**: `tanh` is the default and recommended activation. It provides bounded outputs and smooth gradients — important for PPO's multiple-epoch training.
+4. **Output layer**: Produces logits for discrete actions or mean/variance for continuous actions
+5. **Distribution wrapper**: Automatically wraps the output in the appropriate TFP distribution:
+   - Discrete actions → `Categorical` distribution
+   - Continuous actions → `MultivariateNormalDiag` distribution
+
+The network returns a `PolicyStep` containing the distribution, not raw logits. This means you can call `dist.probs`, `dist.sample()`, and `dist.log_prob()` directly on the output.
+:::
+
+Let's inspect what the network produces:
+
+```{python}
+#| label: code-inspect-actor-output
+#| eval: true
+from tf_agents.environments import suite_gym
+from tf_agents.environments import tf_py_environment
+from tf_agents.networks import actor_distribution_network
+import tensorflow as tf
+
+train_py_env = suite_gym.load('CartPole-v1')
+train_env = tf_py_environment.TFPyEnvironment(train_py_env)
+
+actor_net = actor_distribution_network.ActorDistributionNetwork(
+    train_env.observation_spec(),
+    train_env.action_spec(),
+    fc_layer_params=(64, 64),
+)
+
+# Create a dummy time step
+time_step = train_env.reset()
+
+# Get the policy distribution (observation + step_type + network_state)
+distribution, _ = actor_net(
+    time_step.observation,
+    step_type=time_step.step_type,
+    network_state=(),
+)
+print(f"Action distribution: {distribution}")
+probs = distribution.probs_parameter()
+if probs is None:
+    probs = tf.nn.softmax(distribution.logits_parameter())
+print(f"Action probs: {probs.numpy()}")
+print(f"Action logits: {distribution.logits_parameter().numpy()}")
+```
+
+::: {.callout-warning}
+## Common Pitfall: Network Initialization
+
+TF-Agents networks are **lazy** — they don't build their internal variables until they receive their first input. You must call the network with actual environment data before using it in an agent. The `agent.initialize()` call handles this, but if you're inspecting the network manually, make sure to pass real data first.
+:::
+
+### ValueNetwork {#sec-value-network}
+
+The `ValueNetwork` is simpler — it takes observations and outputs a single scalar value estimate.
+
+```{python}
+#| label: code-value-network
+#| eval: true
+import tensorflow as tf
+from tf_agents.networks import value_network
+from tf_agents.environments import suite_gym
+from tf_agents.environments import tf_py_environment
+
+if 'train_env' not in globals():
+    train_py_env = suite_gym.load('CartPole-v1')
+    train_env = tf_py_environment.TFPyEnvironment(train_py_env)
+
+value_net = value_network.ValueNetwork(
+    train_env.observation_spec(),
+    fc_layer_params=(64, 64),
+    activation_fn=tf.keras.activations.tanh,
+)
+print(f"Value network: {value_net}")
+```
+
+::: {.callout-note}
+## How It Works: ValueNetwork
+
+The `ValueNetwork` is structurally similar to the actor network but with a single output neuron:
+
+1. **Input layer**: Accepts observations matching the `observation_spec`
+2. **Fully connected layers**: Same architecture as the actor (typically)
+3. **Output layer**: A single neuron producing the scalar value estimate $V(s)$
+
+The value network is used by PPO to:
+- Compute GAE advantages (comparing predicted values to actual returns)
+- Bootstrap the return computation at the end of trajectories
+- Provide a baseline for the policy gradient
+:::
+
+### How Actor and Value Networks Work Together {#sec-networks-together}
+
+In PPO, the actor and value networks are trained simultaneously but serve different roles:
+
+```
+                    ┌──────────────────┐
+                    │   Observation    │
+                    └────────┬─────────┘
+                             │
+              ┌──────────────┼──────────────┐
+              │              │              │
+    ┌─────────▼────────┐    │    ┌─────────▼────────┐
+    │  ActorDistribution│    │    │   ValueNetwork   │
+    │     Network       │    │    │                  │
+    └─────────┬─────────┘    │    └─────────┬────────┘
+              │              │              │
+    ┌─────────▼─────────┐    │    ┌────────▼────────┐
+    │  TFP Distribution │    │    │  Scalar V(s)    │
+    │  (policy π(a|s))  │    │    │  (value estimate)│
+    └───────────────────┘    │    └─────────────────┘
+                             │
+              ┌──────────────┴──────────────┐
+              │        PPO Agent            │
+              │  - Computes GAE advantages  │
+              │  - Clips probability ratio  │
+              │  - Updates both networks    │
+              └─────────────────────────────┘
+```
+
+The actor decides *what to do*; the critic evaluates *how good the situation is*. PPO uses the critic's evaluation to guide the actor's updates, while simultaneously training the critic to make better evaluations.
+
+::: {.callout-tip}
+## Pro Tip: Matching Network Architectures
+
+For best results, use the same `fc_layer_params` for both the actor and value networks. This ensures they have comparable representational capacity. A common choice is `(64, 64)` for simple environments like CartPole and `(256, 256)` for more complex environments.
+:::
+
+---
+
+## 9.4 TF-Agents Replay Buffer for PPO {#sec-ppo-replay-buffer}
+
+### Buffer Configuration for On-Policy PPO {#sec-buffer-config}
+
+Unlike off-policy algorithms (DQN, SAC) that use large replay buffers to store thousands of transitions, PPO uses the replay buffer differently. The buffer holds a **single rollout** of experience — typically 2048 timesteps — which is then used for multiple training epochs and discarded.
+
+```{python}
+#| label: code-ppo-replay-buffer
+#| eval: true
+from tf_agents.replay_buffers import tf_uniform_replay_buffer
+
+# Ensure env + networks exist
+if 'train_env' not in globals():
+    train_py_env = suite_gym.load('CartPole-v1')
+    train_env = tf_py_environment.TFPyEnvironment(train_py_env)
+if 'actor_net' not in globals():
+    actor_net = actor_distribution_network.ActorDistributionNetwork(
+        train_env.observation_spec(),
+        train_env.action_spec(),
+        fc_layer_params=(64, 64),
+        activation_fn=tf.keras.activations.tanh,
+    )
+if 'value_net' not in globals():
+    value_net = value_network.ValueNetwork(
+        train_env.observation_spec(),
+        fc_layer_params=(64, 64),
+        activation_fn=tf.keras.activations.tanh,
+    )
+
+if 'agent' not in globals() or not hasattr(agent, 'collect_policy'):
+    optimizer = tf.keras.optimizers.Adam(learning_rate=3e-4)
+    train_step_counter = tf.Variable(0)
+    agent = ppo_agent.PPOAgent(
+        train_env.time_step_spec(),
+        train_env.action_spec(),
+        optimizer=optimizer,
+        actor_net=actor_net,
+        value_net=value_net,
+        num_epochs=4,
+        value_pred_loss_coef=0.5,
+        entropy_regularization=0.01,
+        importance_ratio_clipping=0.2,
+        gradient_clipping=0.5,
+        use_gae=True,
+        use_td_lambda_return=True,
+        lambda_value=0.95,
+        discount_factor=0.99,
+        train_step_counter=train_step_counter,
+    )
+    agent.initialize()
+
+# Buffer holds one rollout of experience
+replay_buffer = tf_uniform_replay_buffer.TFUniformReplayBuffer(
+    data_spec=agent.collect_data_spec,
+    batch_size=train_env.batch_size,
+    max_length=2048,  # rollout_steps
+)
+print(f"Replay buffer max_length: {replay_buffer.capacity}")
+```
+
+::: {.callout-note}
+## How It Works: PPO's Replay Buffer Usage
+
+The PPO replay buffer follows a **collect-then-train** cycle:
+
+1. **Clear**: `replay_buffer.clear()` — empty the buffer from the previous iteration
+2. **Collect**: A driver fills the buffer with fresh experience from the current policy
+3. **Sample**: `replay_buffer.as_dataset()` creates a dataset for training
+4. **Train**: `agent.train()` runs multiple epochs on the sampled data
+5. **Repeat**: Go back to step 1
+
+The buffer is **not** a long-term memory — it's a temporary holding area for the current batch of experience. After training, the data is discarded and fresh data is collected.
+:::
+
+### The Rollout Collection Pattern {#sec-rollout-pattern}
+
+The key parameter is `max_length`, which determines how many timesteps of experience are collected before training. This is the **rollout length**.
+
+```{python}
+#| label: code-rollout-configuration
+#| eval: true
+from tf_agents.replay_buffers import tf_uniform_replay_buffer
+
+# Ensure env + networks exist
+if 'train_env' not in globals():
+    train_py_env = suite_gym.load('CartPole-v1')
+    train_env = tf_py_environment.TFPyEnvironment(train_py_env)
+if 'actor_net' not in globals():
+    actor_net = actor_distribution_network.ActorDistributionNetwork(
+        train_env.observation_spec(),
+        train_env.action_spec(),
+        fc_layer_params=(64, 64),
+        activation_fn=tf.keras.activations.tanh,
+    )
+if 'value_net' not in globals():
+    value_net = value_network.ValueNetwork(
+        train_env.observation_spec(),
+        fc_layer_params=(64, 64),
+        activation_fn=tf.keras.activations.tanh,
+    )
+
+if 'agent' not in globals() or not hasattr(agent, 'collect_policy'):
+    optimizer = tf.keras.optimizers.Adam(learning_rate=3e-4)
+    train_step_counter = tf.Variable(0)
+    agent = ppo_agent.PPOAgent(
+        train_env.time_step_spec(),
+        train_env.action_spec(),
+        optimizer=optimizer,
+        actor_net=actor_net,
+        value_net=value_net,
+        num_epochs=4,
+        value_pred_loss_coef=0.5,
+        entropy_regularization=0.01,
+        importance_ratio_clipping=0.2,
+        gradient_clipping=0.5,
+        use_gae=True,
+        use_td_lambda_return=True,
+        lambda_value=0.95,
+        discount_factor=0.99,
+        train_step_counter=train_step_counter,
+    )
+    agent.initialize()
+
+# Typical rollout lengths for different environments:
+# CartPole (short episodes): 2048 steps
+# Pendulum (long episodes):  2048 steps
+# Complex envs:              4096+ steps
+
+rollout_steps = 2048
+replay_buffer = tf_uniform_replay_buffer.TFUniformReplayBuffer(
+    data_spec=agent.collect_data_spec,
+    batch_size=train_env.batch_size,
+    max_length=rollout_steps,
+)
+print(f"Rollout steps: {rollout_steps}")
+```
+
+::: {.callout-warning}
+## Common Pitfall: Buffer Size vs. Rollout Length
+
+For PPO, the replay buffer's `max_length` should match your rollout length. If the buffer is too small, the driver will overwrite old data before you've collected enough for a full batch. If it's too large, you waste memory storing data that will never be used.
+
+Set `max_length = rollout_steps` for a clean one-to-one mapping.
+:::
+
+### as_dataset() for PPO Training {#sec-as-dataset}
+
+The `as_dataset()` method converts the replay buffer into a `tf.data.Dataset` that can be iterated over during training:
+
+```{python}
+#| label: code-as-dataset
+#| eval: true
+from tf_agents.drivers import dynamic_episode_driver
+from tf_agents.replay_buffers import tf_uniform_replay_buffer
+
+# Ensure env + networks exist
+if 'train_env' not in globals():
+    train_py_env = suite_gym.load('CartPole-v1')
+    train_env = tf_py_environment.TFPyEnvironment(train_py_env)
+if 'actor_net' not in globals():
+    actor_net = actor_distribution_network.ActorDistributionNetwork(
+        train_env.observation_spec(),
+        train_env.action_spec(),
+        fc_layer_params=(64, 64),
+        activation_fn=tf.keras.activations.tanh,
+    )
+if 'value_net' not in globals():
+    value_net = value_network.ValueNetwork(
+        train_env.observation_spec(),
+        fc_layer_params=(64, 64),
+        activation_fn=tf.keras.activations.tanh,
+    )
+
+if 'agent' not in globals() or not hasattr(agent, 'collect_policy'):
+    optimizer = tf.keras.optimizers.Adam(learning_rate=3e-4)
+    train_step_counter = tf.Variable(0)
+    agent = ppo_agent.PPOAgent(
+        train_env.time_step_spec(),
+        train_env.action_spec(),
+        optimizer=optimizer,
+        actor_net=actor_net,
+        value_net=value_net,
+        num_epochs=4,
+        value_pred_loss_coef=0.5,
+        entropy_regularization=0.01,
+        importance_ratio_clipping=0.2,
+        gradient_clipping=0.5,
+        use_gae=True,
+        use_td_lambda_return=True,
+        lambda_value=0.95,
+        discount_factor=0.99,
+        train_step_counter=train_step_counter,
+    )
+    agent.initialize()
+
+if 'replay_buffer' not in globals():
+    replay_buffer = tf_uniform_replay_buffer.TFUniformReplayBuffer(
+        data_spec=agent.collect_data_spec,
+        batch_size=train_env.batch_size,
+        max_length=2048,
+    )
+
+# Seed buffer so sampling succeeds
+if int(replay_buffer.num_frames().numpy()) == 0:
+    dynamic_episode_driver.DynamicEpisodeDriver(
+        train_env, agent.collect_policy,
+        observers=[replay_buffer.add_batch], num_episodes=1,
+    ).run()
+
+# Create a dataset from the replay buffer
+dataset = replay_buffer.as_dataset(
+    sample_batch_size=64,     # mini-batch size
+    num_steps=2,              # consecutive steps for TD
+    num_parallel_calls=3,     # parallel data loading
+).prefetch(3)
+
+# Sample one mini-batch (avoid long full-dataset iteration in notebooks)
+experience, _ = next(iter(dataset))
+print(f"Sampled experience observation shape: {experience.observation.shape}")
+```
+
+::: {.callout-note}
+## How It Works: as_dataset() Parameters
+
+- **`sample_batch_size`**: The mini-batch size for each training step. Typical values are 64-256.
+- **`num_steps`**: How many consecutive timesteps to sample together. For PPO, this is typically 1 (each sample is independent).
+- **`num_parallel_calls`**: Number of parallel threads for data loading. Improves throughput.
+- **`.prefetch(3)`**: Preloads the next 3 batches while the current batch is being processed, hiding I/O latency.
+
+The dataset yields `Trajectory` objects containing `(observation, action, reward, discount, step_type, next_observation)` tuples — exactly what `agent.train()` expects.
+:::
+
+---
+
+## 9.5 Automatic Data Collection with Drivers {#sec-ppo-drivers}
+
+TF-Agents uses **drivers** to automate the process of collecting experience from the environment. For PPO, the most common choice is `DynamicEpisodeDriver`.
+
+### DynamicEpisodeDriver for PPO Rollouts {#sec-dynamic-episode-driver}
+
+```{python}
+#| label: code-dynamic-episode-driver
+#| eval: true
+from tf_agents.drivers import dynamic_episode_driver
+from tf_agents.replay_buffers import tf_uniform_replay_buffer
+
+# Ensure env + networks exist
+if 'train_env' not in globals():
+    train_py_env = suite_gym.load('CartPole-v1')
+    train_env = tf_py_environment.TFPyEnvironment(train_py_env)
+if 'actor_net' not in globals():
+    actor_net = actor_distribution_network.ActorDistributionNetwork(
+        train_env.observation_spec(),
+        train_env.action_spec(),
+        fc_layer_params=(64, 64),
+        activation_fn=tf.keras.activations.tanh,
+    )
+if 'value_net' not in globals():
+    value_net = value_network.ValueNetwork(
+        train_env.observation_spec(),
+        fc_layer_params=(64, 64),
+        activation_fn=tf.keras.activations.tanh,
+    )
+
+if 'agent' not in globals() or not hasattr(agent, 'collect_policy'):
+    optimizer = tf.keras.optimizers.Adam(learning_rate=3e-4)
+    train_step_counter = tf.Variable(0)
+    agent = ppo_agent.PPOAgent(
+        train_env.time_step_spec(),
+        train_env.action_spec(),
+        optimizer=optimizer,
+        actor_net=actor_net,
+        value_net=value_net,
+        num_epochs=4,
+        value_pred_loss_coef=0.5,
+        entropy_regularization=0.01,
+        importance_ratio_clipping=0.2,
+        gradient_clipping=0.5,
+        use_gae=True,
+        use_td_lambda_return=True,
+        lambda_value=0.95,
+        discount_factor=0.99,
+        train_step_counter=train_step_counter,
+    )
+    agent.initialize()
+
+if 'replay_buffer' not in globals():
+    replay_buffer = tf_uniform_replay_buffer.TFUniformReplayBuffer(
+        data_spec=agent.collect_data_spec,
+        batch_size=train_env.batch_size,
+        max_length=2048,
+    )
+
+# Collect experience from exactly 2 episodes per iteration
+driver = dynamic_episode_driver.DynamicEpisodeDriver(
+    train_env,
+    agent.collect_policy,
+    observers=[replay_buffer.add_batch],
+    num_episodes=2,
+)
+print("DynamicEpisodeDriver created")
+```
+
+::: {.callout-note}
+## How It Works: DynamicEpisodeDriver
+
+The `DynamicEpisodeDriver` runs the environment using the agent's collect policy and automatically:
+
+1. **Resets** the environment at the start of each episode
+2. **Steps** the environment using actions from `collect_policy`
+3. **Records** each transition as a `Trajectory`
+4. **Calls observers** (like `replay_buffer.add_batch`) with each trajectory
+5. **Stops** after `num_episodes` episodes are complete
+6. **Returns** the final time step and policy state
+
+The "dynamic" in the name means it handles episodes of variable length naturally — it doesn't assume a fixed number of steps per episode.
+:::
+
+### Collecting Full Trajectories for GAE Computation {#sec-trajectory-collection}
+
+PPO needs complete trajectories to compute GAE advantages. The driver collects these as `Trajectory` objects:
+
+```{python}
+#| label: code-driver-run
+#| eval: true
+from tf_agents.drivers import dynamic_episode_driver
+from tf_agents.replay_buffers import tf_uniform_replay_buffer
+
+# Ensure env + networks exist
+if 'train_env' not in globals():
+    train_py_env = suite_gym.load('CartPole-v1')
+    train_env = tf_py_environment.TFPyEnvironment(train_py_env)
+if 'actor_net' not in globals():
+    actor_net = actor_distribution_network.ActorDistributionNetwork(
+        train_env.observation_spec(),
+        train_env.action_spec(),
+        fc_layer_params=(64, 64),
+        activation_fn=tf.keras.activations.tanh,
+    )
+if 'value_net' not in globals():
+    value_net = value_network.ValueNetwork(
+        train_env.observation_spec(),
+        fc_layer_params=(64, 64),
+        activation_fn=tf.keras.activations.tanh,
+    )
+
+if 'agent' not in globals() or not hasattr(agent, 'collect_policy'):
+    optimizer = tf.keras.optimizers.Adam(learning_rate=3e-4)
+    train_step_counter = tf.Variable(0)
+    agent = ppo_agent.PPOAgent(
+        train_env.time_step_spec(),
+        train_env.action_spec(),
+        optimizer=optimizer,
+        actor_net=actor_net,
+        value_net=value_net,
+        num_epochs=4,
+        value_pred_loss_coef=0.5,
+        entropy_regularization=0.01,
+        importance_ratio_clipping=0.2,
+        gradient_clipping=0.5,
+        use_gae=True,
+        use_td_lambda_return=True,
+        lambda_value=0.95,
+        discount_factor=0.99,
+        train_step_counter=train_step_counter,
+    )
+    agent.initialize()
+
+if 'replay_buffer' not in globals():
+    replay_buffer = tf_uniform_replay_buffer.TFUniformReplayBuffer(
+        data_spec=agent.collect_data_spec,
+        batch_size=train_env.batch_size,
+        max_length=2048,
+    )
+if 'driver' not in globals():
+    driver = dynamic_episode_driver.DynamicEpisodeDriver(
+        train_env, agent.collect_policy,
+        observers=[replay_buffer.add_batch], num_episodes=2,
+    )
+
+# Clear the buffer from previous iteration
+replay_buffer.clear()
+
+# Run the driver to collect fresh experience
+final_time_step, policy_state = driver.run()
+
+# Check how much data was collected
+print(f"Collected {int(replay_buffer.num_frames().numpy())} frames")
+```
+
+Each `Trajectory` contains:
+
+| Field | Shape | Description |
+|-------|-------|-------------|
+| `step_type` | `(B,)` | FIRST, MID, or LAST |
+| `observation` | `(B, obs_dim)` | Environment observation |
+| `action` | `(B,)` or `(B, action_dim)` | Action taken |
+| `reward` | `(B,)` | Reward received |
+| `discount` | `(B,)` | Discount factor |
+| `policy_info` | varies | Log probabilities, value predictions |
+
+::: {.callout-note}
+## Key Insight: Why Observers Matter
+
+The **observer pattern** is how TF-Agents decouples data collection from data storage. The driver doesn't know about replay buffers, metrics, or logging — it just produces trajectories and calls its observers.
+
+You can attach multiple observers to a single driver:
+
+```python
+driver = dynamic_episode_driver.DynamicEpisodeDriver(
+    train_env,
+    agent.collect_policy,
+    observers=[
+        replay_buffer.add_batch,          # Store experience
+        avg_return_metric,                # Track average return
+        tf.py_function(log_to_file, ...), # Custom logging
+    ],
+    num_episodes=2,
+)
+```
+
+Each observer is called with every trajectory, enabling clean separation of concerns.
+:::
+
+### The Observer Pattern {#sec-observer-pattern}
+
+Observers are simply callable objects that receive `Trajectory` data. Common observers include:
+
+```{python}
+#| label: code-observers
+#| eval: true
+from tf_agents.metrics import tf_metrics
+from tf_agents.drivers import dynamic_episode_driver
+from tf_agents.replay_buffers import tf_uniform_replay_buffer
+
+# Ensure env + networks exist
+if 'train_env' not in globals():
+    train_py_env = suite_gym.load('CartPole-v1')
+    train_env = tf_py_environment.TFPyEnvironment(train_py_env)
+if 'actor_net' not in globals():
+    actor_net = actor_distribution_network.ActorDistributionNetwork(
+        train_env.observation_spec(),
+        train_env.action_spec(),
+        fc_layer_params=(64, 64),
+        activation_fn=tf.keras.activations.tanh,
+    )
+if 'value_net' not in globals():
+    value_net = value_network.ValueNetwork(
+        train_env.observation_spec(),
+        fc_layer_params=(64, 64),
+        activation_fn=tf.keras.activations.tanh,
+    )
+
+if 'agent' not in globals() or not hasattr(agent, 'collect_policy'):
+    optimizer = tf.keras.optimizers.Adam(learning_rate=3e-4)
+    train_step_counter = tf.Variable(0)
+    agent = ppo_agent.PPOAgent(
+        train_env.time_step_spec(),
+        train_env.action_spec(),
+        optimizer=optimizer,
+        actor_net=actor_net,
+        value_net=value_net,
+        num_epochs=4,
+        value_pred_loss_coef=0.5,
+        entropy_regularization=0.01,
+        importance_ratio_clipping=0.2,
+        gradient_clipping=0.5,
+        use_gae=True,
+        use_td_lambda_return=True,
+        lambda_value=0.95,
+        discount_factor=0.99,
+        train_step_counter=train_step_counter,
+    )
+    agent.initialize()
+
+if 'replay_buffer' not in globals():
+    replay_buffer = tf_uniform_replay_buffer.TFUniformReplayBuffer(
+        data_spec=agent.collect_data_spec,
+        batch_size=train_env.batch_size,
+        max_length=2048,
+    )
+
+# Metric as an observer
+avg_return_metric = tf_metrics.AverageReturnMetric()
+
+# Custom observer
+def my_observer(trajectory):
+    pass  # no-op demo
+
+# Attach observers to the driver
+driver = dynamic_episode_driver.DynamicEpisodeDriver(
+    train_env,
+    agent.collect_policy,
+    observers=[replay_buffer.add_batch, avg_return_metric],
+    num_episodes=2,
+)
+driver.run()
+print(f"Average return: {float(avg_return_metric.result().numpy()):.1f}")
+```
+
+---
+
+## 9.6 The TF-Agents PPO Training Loop {#sec-ppo-training-loop}
+
+### Complete Training Pattern Using TF-Agents {#sec-complete-training-pattern}
+
+Now let's assemble all the pieces into a complete PPO training loop using only TF-Agents components:
+
+```{python}
+#| label: code-ppo-complete-training
+#| eval: true
+import tensorflow as tf
+import numpy as np
+import matplotlib.pyplot as plt
+
+from tf_agents.environments import suite_gym
+from tf_agents.environments import tf_py_environment
+from tf_agents.networks import actor_distribution_network
+from tf_agents.networks import value_network
+from tf_agents.agents.ppo import ppo_agent
+from tf_agents.replay_buffers import tf_uniform_replay_buffer
+from tf_agents.drivers import dynamic_episode_driver
+from tf_agents.metrics import tf_metrics
+from tf_agents.eval import metric_utils
+from tf_agents.utils import common
+
+# --- Environment ---
+train_py_env = suite_gym.load('CartPole-v1')
+train_env = tf_py_environment.TFPyEnvironment(train_py_env)
+
+# --- Networks ---
+actor_net = actor_distribution_network.ActorDistributionNetwork(
+    train_env.observation_spec(),
+    train_env.action_spec(),
+    fc_layer_params=(64, 64),
+)
+
+value_net = value_network.ValueNetwork(
+    train_env.observation_spec(),
+    fc_layer_params=(64, 64),
+)
+
+# --- Agent ---
+optimizer = tf.keras.optimizers.Adam(learning_rate=3e-4)
+train_step_counter = tf.Variable(0)
+
+agent = ppo_agent.PPOAgent(
+    train_env.time_step_spec(),
+    train_env.action_spec(),
+    optimizer=optimizer,
+    actor_net=actor_net,
+    value_net=value_net,
+    num_epochs=4,
+    value_pred_loss_coef=0.5,
+    entropy_regularization=0.01,
+    importance_ratio_clipping=0.2,
+    gradient_clipping=0.5,
+    use_gae=True,
+    use_td_lambda_return=True,
+    lambda_value=0.95,
+    discount_factor=0.99,
+    train_step_counter=train_step_counter,
+)
+agent.initialize()
+
+# --- Replay Buffer ---
+rollout_steps = 512
+replay_buffer = tf_uniform_replay_buffer.TFUniformReplayBuffer(
+    data_spec=agent.collect_data_spec,
+    batch_size=train_env.batch_size,
+    max_length=rollout_steps,
+)
+
+# --- Metrics ---
+avg_return_metric = tf_metrics.AverageReturnMetric()
+
+# --- Driver ---
+driver = dynamic_episode_driver.DynamicEpisodeDriver(
+    train_env,
+    agent.collect_policy,
+    observers=[replay_buffer.add_batch, avg_return_metric],
+    num_episodes=2,
+)
+
+# --- Training Loop ---
+num_iterations = 20
+
+for iteration in range(num_iterations):
+    # Phase 1: Collect fresh experience
+    replay_buffer.clear()
+    driver.run()
+
+    # Phase 2: Train on the collected experience
+    experience = replay_buffer.gather_all()
+    train_loss = agent.train(experience).loss
+
+    # Phase 3: Report progress
+    if (iteration + 1) % 5 == 0:
+        avg_return = float(avg_return_metric.result().numpy())
+        print(f"Iteration {iteration+1:4d} | "
+              f"Loss: {float(train_loss.numpy()):.3f} | "
+              f"Avg Return: {avg_return:.1f}")
+```
+
+::: {.callout-note}
+## How It Works: The Three-Phase Pattern
+
+Every PPO iteration follows the same three-phase pattern:
+
+**Phase 1 — Collect**: Clear the replay buffer, run the driver to collect fresh experience from the current policy. The driver fills the buffer with trajectories.
+
+**Phase 2 — Train**: Gather all experience from the buffer and pass it to `agent.train()`. The agent internally:
+- Computes GAE advantages and $\lambda$-returns
+- Runs `num_epochs` gradient steps with mini-batch sampling
+- Clips the probability ratio at each step
+- Updates both actor and value networks
+
+**Phase 3 — Report**: Read metrics, log progress, and optionally save checkpoints.
+
+This pattern is clean, modular, and easy to extend. Each phase uses independent TF-Agents components that can be swapped or customized.
+:::
+
+### How agent.train() Handles Multi-Epoch PPO Updates {#sec-agent-train}
+
+When you call `agent.train(experience)`, TF-Agents performs the following steps internally:
+
+```
+agent.train(experience)
+├── 1. Compute value predictions for all timesteps
+├── 2. Compute GAE advantages (if use_gae=True)
+├── 3. Compute λ-returns (if use_td_lambda_return=True)
+├── 4. Normalize advantages (if configured)
+├── 5. For each epoch (num_epochs times):
+│   ├── 5a. Shuffle the experience
+│   ├── 5b. Split into mini-batches
+│   ├── 5c. For each mini-batch:
+│   │   ├── Compute probability ratio r(θ)
+│   │   ├── Compute clipped surrogate loss
+│   │   ├── Compute value prediction loss
+│   │   ├── Compute entropy regularization
+│   │   ├── Combine into total loss
+│   │   ├── Compute gradients
+│   │   ├── Apply gradient clipping
+│   │   └── Apply gradients via optimizer
+│   └── 5d. Increment train_step_counter
+└── 6. Return training metrics (loss, etc.)
+```
+
+::: {.callout-note}
+## Key Insight: What agent.train() Abstracts Away
+
+The `agent.train()` call hides a tremendous amount of complexity:
+
+- **GAE computation**: You don't need to manually compute TD errors and accumulate advantages
+- **Mini-batch shuffling**: The experience is automatically shuffled each epoch
+- **Probability ratio computation**: TF-Agents uses the stored `log_probability` from `policy_info` to compute the ratio
+- **Clipped loss**: The min-of-clipped-and-unclipped logic is handled internally
+- **Gradient clipping**: Applied automatically if `gradient_clipping` is set
+
+This is the power of TF-Agents — you configure the agent once, then call `train()` and let the library handle the details.
+:::
+
+### The Role of common.function() for Graph Mode {#sec-common-function}
+
+TF-Agents uses `common.function()` as a wrapper around `@tf.function` for graph-mode execution:
+
+```{python}
+#| label: code-common-function
+#| eval: true
+from tf_agents.utils import common
+from tf_agents.drivers import dynamic_episode_driver
+from tf_agents.replay_buffers import tf_uniform_replay_buffer
+import tensorflow as tf
+from tf_agents.environments import suite_gym, tf_py_environment
+from tf_agents.networks import actor_distribution_network, value_network
+from tf_agents.agents.ppo import ppo_agent
+
+train_py_env = suite_gym.load('CartPole-v1')
+train_env = tf_py_environment.TFPyEnvironment(train_py_env)
+actor_net = actor_distribution_network.ActorDistributionNetwork(
+    train_env.observation_spec(), train_env.action_spec(), fc_layer_params=(64, 64))
+value_net = value_network.ValueNetwork(train_env.observation_spec(), fc_layer_params=(64, 64))
+agent = ppo_agent.PPOAgent(
+    train_env.time_step_spec(), train_env.action_spec(),
+    optimizer=tf.keras.optimizers.Adam(3e-4),
+    actor_net=actor_net, value_net=value_net,
+    num_epochs=2, use_gae=True, use_td_lambda_return=True,
+    lambda_value=0.95, discount_factor=0.99,
+    train_step_counter=tf.Variable(0),
+)
+agent.initialize()
+replay_buffer = tf_uniform_replay_buffer.TFUniformReplayBuffer(
+    data_spec=agent.collect_data_spec, batch_size=1, max_length=512)
+dynamic_episode_driver.DynamicEpisodeDriver(
+    train_env, agent.collect_policy,
+    observers=[replay_buffer.add_batch], num_episodes=1).run()
+experience = replay_buffer.gather_all()
+
+# Prefer graph-mode train; TF 2.19 + TF-Agents 0.19 can fail tracing DictWrapper
+try:
+    train_step = common.function(agent.train)
+    result = train_step(experience)
+except TypeError:
+    # Bypass the tf.function-wrapped agent.train and call the eager body
+    print("common.function tracing unavailable; using eager agent._train")
+    result = agent._train(experience, weights=None)
+print(f"Train loss: {float(result.loss.numpy()):.3f}")
+```
+
+::: {.callout-note}
+## How It Works: common.function()
+
+`common.function()` is TF-Agents' wrapper around TensorFlow's `@tf.function` decorator. It provides:
+
+1. **Graph compilation**: The first call traces the function and compiles it into a TensorFlow graph. Subsequent calls execute the graph directly, bypassing Python overhead.
+2. **Variable initialization**: Ensures all variables are initialized before the first call.
+3. **Consistent behavior**: Works correctly with TF-Agents' internal variable management.
+
+In practice, `agent.train()` is already wrapped with `common.function()` internally, so you typically don't need to wrap it yourself. But if you write custom training steps, `common.function()` is the right tool.
+:::
+
+---
+
+## 9.7 GAE in TF-Agents {#sec-ppo-gae}
+
+### How TF-Agents Computes Generalized Advantage Estimation {#sec-gae-computation}
+
+When you set `use_gae=True` in the `PPOAgent`, TF-Agents computes GAE advantages internally during `agent.train()`. You don't need to compute them manually — the agent handles everything.
+
+Here's what happens under the hood:
+
+```{python}
+#| label: code-gae-internal
+#| eval: true
+# Inside PPOAgent.train(), when use_gae=True:
+#
+# 1. Get value predictions from value_net for all timesteps
+#    values = value_net(observations)
+#
+# 2. Compute TD errors for each timestep:
+#    delta[t] = reward[t] + gamma * value[t+1] - value[t]
+#
+# 3. Accumulate GAE advantages backwards:
+#    advantage[T] = delta[T]
+#    advantage[t] = delta[t] + gamma * lambd * advantage[t+1]
+#
+# 4. Compute λ-returns:
+#    returns[t] = advantage[t] + value[t]
+#
+# 5. Normalize advantages (if configured)
+#
+# 6. Use advantages for policy gradient, returns for value loss
+```
+
+::: {.callout-note}
+## Key Insight: GAE as a Bias-Variance Dial
+
+The $\lambda$ parameter in GAE is a smooth interpolation between two extremes:
+
+| $\lambda$ Value | Behavior | Bias | Variance |
+|-----------------|----------|------|----------|
+| 0.0 | Pure TD(0) | High | Low |
+| 0.5 | Halfway blend | Medium | Medium |
+| 0.95 | Mostly MC | Low | Medium |
+| 1.0 | Pure Monte Carlo | Low | High |
+
+At $\lambda = 0.95$, GAE uses mostly actual rewards (low bias) but discounts distant TD errors (controlled variance). This is why 0.95 is the default — it works well across most environments.
+:::
+
+### The Lambda Parameter as a Bias-Variance Dial {#sec-lambda-dial}
+
+Think of $\lambda$ as a **mixing knob** between two ways of estimating advantages:
+
+**Low $\lambda$ (e.g., 0.5)**: The agent trusts its value function more. Advantages are computed from recent TD errors, which are low-variance but potentially biased if the value function is inaccurate.
+
+**High $\lambda$ (e.g., 0.97)**: The agent trusts actual rewards more. Advantages incorporate more of the real reward signal, which is low-bias but higher-variance.
+
+::: {.callout-tip}
+## Pro Tip: When to Adjust Lambda
+
+- **Noisy environments** (stochastic rewards, random dynamics): Decrease $\lambda$ to 0.9 — the value function provides a smoother signal than noisy rewards.
+- **Deterministic environments** (physics simulations, board games): Increase $\lambda$ to 0.97 — actual rewards are reliable.
+- **Sparse rewards** (reward only at episode end): Keep $\lambda$ at 0.95 — you need the full reward signal to propagate back.
+- **Unstable training**: Decrease $\lambda$ — the value function provides a stabilizing baseline.
+:::
+
+### use_gae=True and lambd=0.95 Configuration {#sec-gae-config}
+
+The standard PPO configuration in TF-Agents:
+
+```{python}
+#| label: code-gae-standard-config
+#| eval: true
+import tensorflow as tf
+from tf_agents.environments import suite_gym, tf_py_environment
+from tf_agents.networks import actor_distribution_network, value_network
+from tf_agents.agents.ppo import ppo_agent
+
+if 'train_env' not in globals():
+    train_py_env = suite_gym.load('CartPole-v1')
+    train_env = tf_py_environment.TFPyEnvironment(train_py_env)
+if 'actor_net' not in globals():
+    actor_net = actor_distribution_network.ActorDistributionNetwork(
+        train_env.observation_spec(), train_env.action_spec(), fc_layer_params=(64, 64))
+if 'value_net' not in globals():
+    value_net = value_network.ValueNetwork(train_env.observation_spec(), fc_layer_params=(64, 64))
+
+agent = ppo_agent.PPOAgent(
+    train_env.time_step_spec(),
+    train_env.action_spec(),
+    optimizer=tf.keras.optimizers.Adam(learning_rate=3e-4),
+    actor_net=actor_net,
+    value_net=value_net,
+    use_gae=True,              # Enable GAE advantage computation
+    use_td_lambda_return=True, # Use λ-returns for value targets
+    lambda_value=0.95,         # The GAE lambda parameter
+    discount_factor=0.99,
+    train_step_counter=tf.Variable(0),
+)
+agent.initialize()
+print("PPOAgent configured with GAE lambda_value=0.95")
+```
+
+This combination means:
+- Advantages are computed using GAE with $\lambda = 0.95$
+- Value function targets are $\lambda$-returns (consistent with the advantages)
+- The policy gradient uses GAE advantages
+- The value loss uses $\lambda$-returns as targets
+
+::: {.callout-warning}
+## Common Pitfall: use_gae vs. use_td_lambda_return
+
+Both parameters should typically be set to `True` together:
+
+- `use_gae=True` without `use_td_lambda_return=True`: GAE advantages are computed, but the value function is trained on simple TD targets. This inconsistency can cause training issues.
+- `use_td_lambda_return=True` without `use_gae=True`: Value targets use $\lambda$-returns, but advantages are computed differently. Also inconsistent.
+
+Set both to `True` for a coherent training pipeline.
+:::
+
+---
+
+## 9.8 Evaluation with TF-Agents Metrics {#sec-ppo-evaluation}
+
+### tf_metrics.AverageReturnMetric {#sec-avg-return-metric}
+
+TF-Agents provides built-in metrics for tracking training progress. The most important is `AverageReturnMetric`:
+
+```{python}
+#| label: code-average-return-metric
+#| eval: true
+from tf_agents.metrics import tf_metrics
+from tf_agents.drivers import dynamic_episode_driver
+import tensorflow as tf
+from tf_agents.environments import suite_gym, tf_py_environment
+from tf_agents.networks import actor_distribution_network, value_network
+from tf_agents.agents.ppo import ppo_agent
+
+if 'agent' not in globals() or not hasattr(agent, 'collect_policy'):
+    train_py_env = suite_gym.load('CartPole-v1')
+    train_env = tf_py_environment.TFPyEnvironment(train_py_env)
+    actor_net = actor_distribution_network.ActorDistributionNetwork(
+        train_env.observation_spec(), train_env.action_spec(), fc_layer_params=(64, 64))
+    value_net = value_network.ValueNetwork(train_env.observation_spec(), fc_layer_params=(64, 64))
+    agent = ppo_agent.PPOAgent(
+        train_env.time_step_spec(), train_env.action_spec(),
+        optimizer=tf.keras.optimizers.Adam(3e-4),
+        actor_net=actor_net, value_net=value_net,
+        num_epochs=2, use_gae=True, use_td_lambda_return=True,
+        lambda_value=0.95, discount_factor=0.99,
+        train_step_counter=tf.Variable(0),
+    )
+    agent.initialize()
+
+# Create the metric
+avg_return_metric = tf_metrics.AverageReturnMetric()
+
+# Use it as an observer in the driver
+driver = dynamic_episode_driver.DynamicEpisodeDriver(
+    train_env,
+    agent.collect_policy,
+    observers=[avg_return_metric],  # Metric receives every trajectory
+    num_episodes=2,
+)
+
+# After running the driver, read the metric
+driver.run()
+print(f"Average return: {float(avg_return_metric.result().numpy()):.1f}")
+```
+
+::: {.callout-note}
+## How It Works: AverageReturnMetric
+
+The `AverageReturnMetric` tracks the sum of rewards per episode:
+
+1. It receives `Trajectory` objects from the driver's observer pipeline
+2. It accumulates rewards until it sees a `LAST` step type (episode end)
+3. It records the total episode return
+4. `result()` returns the average return across all completed episodes
+
+This is the standard way to measure how well your PPO agent is performing.
+:::
+
+### Other Useful Metrics {#sec-other-metrics}
+
+TF-Agents provides several other metrics for PPO evaluation:
+
+```{python}
+#| label: code-ppo-metrics
+#| eval: true
+from tf_agents.metrics import tf_metrics
+
+# Episode length — how many steps per episode
+avg_episode_length = tf_metrics.AverageEpisodeLengthMetric()
+
+# Number of completed episodes
+num_episodes = tf_metrics.NumberOfEpisodes()
+
+# Average reward over a rolling window
+# (useful for smoothing noisy returns)
+```
+
+| Metric | What It Measures | When to Use |
+|--------|-----------------|-------------|
+| `AverageReturnMetric` | Mean episode return | Always — primary performance measure |
+| `AverageEpisodeLengthMetric` | Mean steps per episode | Debugging — is the agent surviving longer? |
+| `NumberOfEpisodes` | Total episodes completed | Tracking data collection rate |
+
+### metric_utils.eager_compute {#sec-eager-compute}
+
+For evaluation on a separate environment, TF-Agents provides `metric_utils.eager_compute`:
+
+```{python}
+#| label: code-eager-compute
+#| eval: true
+from tf_agents.eval import metric_utils
+from tf_agents.metrics import tf_metrics
+from tf_agents.environments import suite_gym, tf_py_environment
+import tensorflow as tf
+from tf_agents.networks import actor_distribution_network, value_network
+from tf_agents.agents.ppo import ppo_agent
+
+if 'agent' not in globals() or not hasattr(agent, 'policy'):
+    train_py_env = suite_gym.load('CartPole-v1')
+    train_env = tf_py_environment.TFPyEnvironment(train_py_env)
+    actor_net = actor_distribution_network.ActorDistributionNetwork(
+        train_env.observation_spec(), train_env.action_spec(), fc_layer_params=(64, 64))
+    value_net = value_network.ValueNetwork(train_env.observation_spec(), fc_layer_params=(64, 64))
+    agent = ppo_agent.PPOAgent(
+        train_env.time_step_spec(), train_env.action_spec(),
+        optimizer=tf.keras.optimizers.Adam(3e-4),
+        actor_net=actor_net, value_net=value_net,
+        num_epochs=2, use_gae=True, use_td_lambda_return=True,
+        lambda_value=0.95, discount_factor=0.99,
+        train_step_counter=tf.Variable(0),
+    )
+    agent.initialize()
+
+# Create evaluation metrics
+eval_metrics = [
+    tf_metrics.AverageReturnMetric(),
+    tf_metrics.AverageEpisodeLengthMetric(),
+]
+
+# Run evaluation on a separate environment
+eval_py_env = suite_gym.load('CartPole-v1')
+eval_env = tf_py_environment.TFPyEnvironment(eval_py_env)
+
+# metric_utils.eager_compute runs the policy and updates metrics
+results = metric_utils.eager_compute(
+    eval_metrics,
+    eval_env,
+    agent.policy,
+    num_episodes=5,
+    train_step=agent.train_step_counter,
+)
+
+for name, value in results.items():
+    print(f"{name}: {float(value.numpy()):.1f}")
+```
+
+::: {.callout-note}
+## How It Works: eager_compute
+
+`metric_utils.eager_compute` does two things:
+
+1. **Logs metrics to TensorBoard**: Each metric's value is written to the summary writer at the current `global_step`.
+2. **Returns metric values**: You can read the results programmatically.
+
+This is the standard way to run periodic evaluations during training without interfering with the main training loop.
+:::
+
+### Tracking Training Progress {#sec-tracking-progress}
+
+Here's how to integrate metrics into a complete training loop:
+
+```{python}
+#| label: code-metrics-in-training
+#| eval: true
+from tf_agents.metrics import tf_metrics
+from tf_agents.drivers import dynamic_episode_driver
+from tf_agents.replay_buffers import tf_uniform_replay_buffer
+import tensorflow as tf
+from tf_agents.environments import suite_gym, tf_py_environment
+from tf_agents.networks import actor_distribution_network, value_network
+from tf_agents.agents.ppo import ppo_agent
+
+# Fresh compact PPO setup for the metrics demo
+train_py_env = suite_gym.load('CartPole-v1')
+train_env = tf_py_environment.TFPyEnvironment(train_py_env)
+eval_py_env = suite_gym.load('CartPole-v1')
+eval_env = tf_py_environment.TFPyEnvironment(eval_py_env)
+
+actor_net = actor_distribution_network.ActorDistributionNetwork(
+    train_env.observation_spec(), train_env.action_spec(), fc_layer_params=(64, 64))
+value_net = value_network.ValueNetwork(train_env.observation_spec(), fc_layer_params=(64, 64))
+agent = ppo_agent.PPOAgent(
+    train_env.time_step_spec(), train_env.action_spec(),
+    optimizer=tf.keras.optimizers.Adam(3e-4),
+    actor_net=actor_net, value_net=value_net,
+    num_epochs=2, use_gae=True, use_td_lambda_return=True,
+    lambda_value=0.95, discount_factor=0.99,
+    train_step_counter=tf.Variable(0),
+)
+agent.initialize()
+
+replay_buffer = tf_uniform_replay_buffer.TFUniformReplayBuffer(
+    data_spec=agent.collect_data_spec, batch_size=train_env.batch_size, max_length=512)
+
+# Training metrics
+train_metrics = [
+    tf_metrics.AverageReturnMetric(),
+    tf_metrics.AverageEpisodeLengthMetric(),
+    tf_metrics.NumberOfEpisodes(),
+]
+
+eval_metrics = [
+    tf_metrics.AverageReturnMetric(),
+    tf_metrics.AverageEpisodeLengthMetric(),
+]
+
+# Attach to training driver
+driver = dynamic_episode_driver.DynamicEpisodeDriver(
+    train_env,
+    agent.collect_policy,
+    observers=[replay_buffer.add_batch] + train_metrics,
+    num_episodes=2,
+)
+
+eval_driver = dynamic_episode_driver.DynamicEpisodeDriver(
+    eval_env,
+    agent.policy,
+    observers=list(eval_metrics),
+    num_episodes=3,
+)
+
+# Training loop with periodic evaluation
+num_iterations = 20
+eval_interval = 10
+
+for iteration in range(num_iterations):
+    replay_buffer.clear()
+    driver.run()
+    train_loss = agent.train(replay_buffer.gather_all()).loss
+
+    # Periodic evaluation
+    if (iteration + 1) % eval_interval == 0:
+        avg_return = float(train_metrics[0].result().numpy())
+        avg_length = float(train_metrics[1].result().numpy())
+        print(f"Iter {iteration+1:4d} | Loss: {float(train_loss.numpy()):.3f} | "
+              f"Return: {avg_return:.1f} | Length: {avg_length:.1f}")
+
+        eval_driver.run()
+        eval_return = float(eval_metrics[0].result().numpy())
+        print(f"  Eval Return: {eval_return:.1f}")
+```
+
+---
+
+## 9.9 Complete End-to-End PPO Example {#sec-ppo-end-to-end}
+
+### CartPole with PPO (Discrete Actions) {#sec-cartpole-ppo}
+
+Here's a complete, working PPO pipeline for CartPole using only TF-Agents components:
+
+```{python}
+#| label: code-cartpole-ppo-complete
+#| eval: true
+import numpy as np
+_orig_unique = getattr(np, '_orig_unique_backup', np.unique if np.unique.__name__ != '_unique_compat' else np.unique)
+if not hasattr(np, '_orig_unique_backup'):
+    np._orig_unique_backup = np.unique if np.unique.__name__ != '_unique_compat' else np.unique
+def _unique_compat(ar, *args, **kwargs):
+    out = np._orig_unique_backup(ar, *args, **kwargs)
+    if isinstance(out, np.ndarray) and out.ndim >= 1 and out.size >= 1:
+        class _Compat(np.ndarray):
+            def __int__(self):
+                return int(np.asarray(self).reshape(-1)[0])
+        return np.asarray(out).view(_Compat)
+    return out
+_unique_compat.__name__ = '_unique_compat'
+np.unique = _unique_compat
+
+"""
+Complete PPO training for CartPole-v1 using TF-Agents.
+All components are from the TF-Agents library.
+"""
+
+import tensorflow as tf
+import numpy as np
+import matplotlib.pyplot as plt
+
+from tf_agents.environments import suite_gym
+from tf_agents.environments import tf_py_environment
+from tf_agents.networks import actor_distribution_network
+from tf_agents.networks import value_network
+from tf_agents.agents.ppo import ppo_agent
+from tf_agents.replay_buffers import tf_uniform_replay_buffer
+from tf_agents.drivers import dynamic_episode_driver
+from tf_agents.metrics import tf_metrics
+from tf_agents.eval import metric_utils
+
+# ============================================================
+# 1. Environment Setup
+# ============================================================
+train_py_env = suite_gym.load('CartPole-v1')
+train_env = tf_py_environment.TFPyEnvironment(train_py_env)
+
+eval_py_env = suite_gym.load('CartPole-v1')
+eval_env = tf_py_environment.TFPyEnvironment(eval_py_env)
+
+print(f"Observation spec: {train_env.observation_spec()}")
+print(f"Action spec: {train_env.action_spec()}")
+print(f"  Discrete actions: {train_env.action_spec().maximum - train_env.action_spec().minimum + 1}")
+
+# ============================================================
+# 2. Network Architecture
+# ============================================================
+actor_net = actor_distribution_network.ActorDistributionNetwork(
+    train_env.observation_spec(),
+    train_env.action_spec(),
+    fc_layer_params=(64, 64),
+    activation_fn=tf.keras.activations.tanh,
+)
+
+value_net = value_network.ValueNetwork(
+    train_env.observation_spec(),
+    fc_layer_params=(64, 64),
+    activation_fn=tf.keras.activations.tanh,
+)
+
+# ============================================================
+# 3. PPO Agent
+# ============================================================
+optimizer = tf.keras.optimizers.Adam(learning_rate=3e-4)
+train_step_counter = tf.Variable(0)
+
+agent = ppo_agent.PPOAgent(
+    train_env.time_step_spec(),
+    train_env.action_spec(),
+    optimizer=optimizer,
+    actor_net=actor_net,
+    value_net=value_net,
+    num_epochs=4,
+    value_pred_loss_coef=0.5,
+    entropy_regularization=0.01,
+    importance_ratio_clipping=0.2,
+    gradient_clipping=0.5,
+    use_gae=True,
+    use_td_lambda_return=True,
+    lambda_value=0.95,
+    discount_factor=0.99,
+    train_step_counter=train_step_counter,
+)
+agent.initialize()
+
+# ============================================================
+# 4. Replay Buffer
+# ============================================================
+rollout_steps = 512
+replay_buffer = tf_uniform_replay_buffer.TFUniformReplayBuffer(
+    data_spec=agent.collect_data_spec,
+    batch_size=train_env.batch_size,
+    max_length=rollout_steps,
+)
+
+# ============================================================
+# 5. Metrics
+# ============================================================
+train_metrics = [
+    tf_metrics.AverageReturnMetric(),
+    tf_metrics.AverageEpisodeLengthMetric(),
+]
+
+eval_metrics = [
+    tf_metrics.AverageReturnMetric(),
+    tf_metrics.AverageEpisodeLengthMetric(),
+]
+
+# ============================================================
+# 6. Drivers
+# ============================================================
+train_driver = dynamic_episode_driver.DynamicEpisodeDriver(
+    train_env,
+    agent.collect_policy,
+    observers=[replay_buffer.add_batch] + train_metrics,
+    num_episodes=2,
+)
+
+eval_driver = dynamic_episode_driver.DynamicEpisodeDriver(
+    eval_env,
+    agent.policy,
+    observers=[m for m in eval_metrics],
+    num_episodes=3,
+)
+
+# ============================================================
+# 7. Training Loop
+# ============================================================
+num_iterations = 20
+eval_interval = 10
+
+train_returns = []
+eval_returns = []
+train_losses = []
+
+print("Starting PPO training on CartPole-v1...")
+print(f"  Rollout steps: {rollout_steps}")
+print(f"  PPO epochs: 4")
+print(f"  GAE lambda: 0.95")
+print(f"  Clip epsilon: 0.2")
+print()
+
+for iteration in range(num_iterations):
+    # Collect
+    replay_buffer.clear()
+    train_driver.run()
+
+    # Train
+    experience = replay_buffer.gather_all()
+    train_result = agent.train(experience)
+    train_losses.append(float(train_result.loss.numpy()))
+
+    # Record training metrics
+    train_returns.append(float(train_metrics[0].result().numpy()))
+
+    # Periodic evaluation
+    if (iteration + 1) % eval_interval == 0:
+        eval_driver.run()
+        eval_return = float(eval_metrics[0].result().numpy())
+        eval_returns.append(eval_return)
+
+        print(f"Iteration {iteration+1:4d} | "
+              f"Train Return: {train_returns[-1]:.1f} | "
+              f"Eval Return: {eval_return:.1f} | "
+              f"Loss: {float(train_result.loss.numpy()):.3f}")
+
+# ============================================================
+# 8. Results
+# ============================================================
+print("\nTraining complete!")
+print(f"Final training return: {float(train_returns[-1]):.1f}")
+if eval_returns:
+    print(f"Final eval return: {float(eval_returns[-1]):.1f}")
+
+# Plot results
+fig, axes = plt.subplots(1, 2, figsize=(12, 4))
+
+# Training returns
+axes[0].plot(train_returns, alpha=0.5, label='Train')
+if eval_returns:
+    eval_x = list(range(eval_interval - 1, num_iterations, eval_interval))
+    axes[0].plot(eval_x, eval_returns, 'r-', label='Eval', linewidth=2)
+axes[0].axhline(200, color='gray', linestyle='--', alpha=0.5, label='Max')
+axes[0].set_xlabel('Iteration')
+axes[0].set_ylabel('Episode Return')
+axes[0].set_title('PPO on CartPole-v1')
+axes[0].legend()
+axes[0].grid(True, alpha=0.3)
+
+# Training loss
+axes[1].plot(train_losses, alpha=0.7)
+axes[1].set_xlabel('Iteration')
+axes[1].set_ylabel('Training Loss')
+axes[1].set_title('PPO Training Loss')
+axes[1].grid(True, alpha=0.3)
+
+plt.tight_layout()
+plt.savefig('chapter_09_cartpole_ppo.png', dpi=150)
+print("Saved results to chapter_09_cartpole_ppo.png")
+
+train_env.close()
+eval_env.close()
+```
+
+::: {.callout-note}
+## How It Works: The CartPole PPO Pipeline
+
+This example demonstrates the complete TF-Agents PPO workflow:
+
+1. **Environment**: Wrapped in `TFPyEnvironment` for TF-Agents compatibility
+2. **Networks**: Separate `ActorDistributionNetwork` and `ValueNetwork` with tanh activation
+3. **Agent**: `PPOAgent` with standard hyperparameters (4 epochs, GAE, clipping)
+4. **Buffer**: `TFUniformReplayBuffer` sized for the rollout
+5. **Metrics**: Training and evaluation metrics as observers
+6. **Drivers**: `DynamicEpisodeDriver` for both training and evaluation
+7. **Training**: Collect → Train → Evaluate loop
+8. **Results**: Visualization of training progress
+:::
+
+### Pendulum with Continuous PPO {#sec-pendulum-ppo}
+
+PPO also works for continuous action spaces. Here's the same pipeline adapted for Pendulum:
+
+```{python}
+#| label: code-pendulum-ppo-complete
+#| eval: true
+"""
+Complete PPO training for Pendulum-v1 using TF-Agents.
+Demonstrates continuous action space handling.
+"""
+
+import tensorflow as tf
+import numpy as np
+import matplotlib.pyplot as plt
+
+from tf_agents.environments import suite_gym
+from tf_agents.environments import tf_py_environment
+from tf_agents.networks import actor_distribution_network
+from tf_agents.networks import value_network
+from tf_agents.agents.ppo import ppo_agent
+from tf_agents.replay_buffers import tf_uniform_replay_buffer
+from tf_agents.drivers import dynamic_episode_driver
+from tf_agents.metrics import tf_metrics
+
+# ============================================================
+# 1. Environment Setup
+# ============================================================
+train_py_env = suite_gym.load('Pendulum-v1')
+train_env = tf_py_environment.TFPyEnvironment(train_py_env)
+
+eval_py_env = suite_gym.load('Pendulum-v1')
+eval_env = tf_py_environment.TFPyEnvironment(eval_py_env)
+
+print(f"Observation spec: {train_env.observation_spec()}")
+print(f"Action spec: {train_env.action_spec()}")
+print(f"  Continuous action range: [{train_env.action_spec().minimum}, "
+      f"{train_env.action_spec().maximum}]")
+
+# ============================================================
+# 2. Network Architecture
+# ============================================================
+# For continuous actions, ActorDistributionNetwork automatically
+# outputs a MultivariateNormalDiag distribution
+# Smaller nets / fewer epochs for notebook execution (use 256/256 + 10 epochs for real runs)
+actor_net = actor_distribution_network.ActorDistributionNetwork(
+    train_env.observation_spec(),
+    train_env.action_spec(),
+    fc_layer_params=(64, 64),
+    activation_fn=tf.keras.activations.tanh,
+)
+
+value_net = value_network.ValueNetwork(
+    train_env.observation_spec(),
+    fc_layer_params=(64, 64),
+    activation_fn=tf.keras.activations.tanh,
+)
+
+# ============================================================
+# 3. PPO Agent
+# ============================================================
+optimizer = tf.keras.optimizers.Adam(learning_rate=3e-4)
+train_step_counter = tf.Variable(0)
+
+agent = ppo_agent.PPOAgent(
+    train_env.time_step_spec(),
+    train_env.action_spec(),
+    optimizer=optimizer,
+    actor_net=actor_net,
+    value_net=value_net,
+    num_epochs=2,                # Notebook-friendly; use ~10 for real continuous runs
+    value_pred_loss_coef=0.5,
+    entropy_regularization=0.001,  # Smaller entropy for continuous
+    importance_ratio_clipping=0.2,
+    gradient_clipping=0.5,
+    use_gae=True,
+    use_td_lambda_return=True,
+    lambda_value=0.95,
+    discount_factor=0.99,
+    train_step_counter=train_step_counter,
+)
+agent.initialize()
+
+# ============================================================
+# 4. Replay Buffer
+# ============================================================
+rollout_steps = 256
+replay_buffer = tf_uniform_replay_buffer.TFUniformReplayBuffer(
+    data_spec=agent.collect_data_spec,
+    batch_size=train_env.batch_size,
+    max_length=rollout_steps,
+)
+
+# ============================================================
+# 5. Metrics
+# ============================================================
+train_metrics = [
+    tf_metrics.AverageReturnMetric(),
+    tf_metrics.AverageEpisodeLengthMetric(),
+]
+
+eval_metrics = [
+    tf_metrics.AverageReturnMetric(),
+]
+
+# ============================================================
+# 6. Drivers
+# ============================================================
+train_driver = dynamic_episode_driver.DynamicEpisodeDriver(
+    train_env,
+    agent.collect_policy,
+    observers=[replay_buffer.add_batch] + train_metrics,
+    num_episodes=1,
+)
+
+eval_driver = dynamic_episode_driver.DynamicEpisodeDriver(
+    eval_env,
+    agent.policy,
+    observers=[m for m in eval_metrics],
+    num_episodes=1,
+)
+
+# ============================================================
+# 7. Training Loop
+# ============================================================
+num_iterations = 5
+eval_interval = 5
+
+train_returns = []
+eval_returns = []
+
+print("Starting PPO training on Pendulum-v1...", flush=True)
+print(f"  Continuous action space: 1D torque in [-2.0, 2.0]", flush=True)
+print(f"  Actor outputs: MultivariateNormalDiag (mean + std)", flush=True)
+print(flush=True)
+
+for iteration in range(num_iterations):
+    replay_buffer.clear()
+    train_driver.run()
+
+    experience = replay_buffer.gather_all()
+    train_result = agent.train(experience)
+
+    train_returns.append(float(train_metrics[0].result().numpy()))
+    print(f"Iteration {iteration+1:4d} | "
+          f"Train Return: {train_returns[-1]:.1f} | "
+          f"Loss: {float(train_result.loss.numpy()):.3f}", flush=True)
+
+    if (iteration + 1) % eval_interval == 0:
+        eval_driver.run()
+        eval_return = float(eval_metrics[0].result().numpy())
+        eval_returns.append(eval_return)
+        print(f"  Eval Return: {eval_return:.1f}", flush=True)
+# ============================================================
+# 8. Results
+# ============================================================
+print("\nTraining complete!")
+
+fig, ax = plt.subplots(figsize=(8, 4))
+ax.plot(train_returns, alpha=0.5, label='Train')
+if eval_returns:
+    eval_x = list(range(eval_interval - 1, num_iterations, eval_interval))
+    ax.plot(eval_x, eval_returns, 'r-', label='Eval', linewidth=2)
+ax.set_xlabel('Iteration')
+ax.set_ylabel('Episode Return')
+ax.set_title('PPO on Pendulum-v1 (Continuous Control)')
+ax.legend()
+ax.grid(True, alpha=0.3)
+plt.tight_layout()
+plt.savefig('chapter_09_pendulum_ppo.png', dpi=150)
+print("Saved results to chapter_09_pendulum_ppo.png")
+
+train_env.close()
+eval_env.close()
+```
+
+::: {.callout-note}
+## Key Differences: Continuous vs. Discrete PPO
+
+The Pendulum example differs from CartPole in several important ways:
+
+| Aspect | CartPole (Discrete) | Pendulum (Continuous) |
+|--------|---------------------|----------------------|
+| **Actor output** | Categorical distribution | MultivariateNormalDiag |
+| **Network size** | (64, 64) | (256, 256) |
+| **Entropy reg.** | 0.01 | 0.001 |
+| **num_epochs** | 4 | 10 |
+| **Action space** | 2 discrete actions | 1D torque in [-2, 2] |
+
+The `ActorDistributionNetwork` automatically adapts to the action spec — for discrete actions, it outputs a `Categorical` distribution; for continuous actions, it outputs a `MultivariateNormalDiag` distribution with learnable mean and standard deviation.
+:::
+
+::: {.callout-warning}
+## Common Pitfall: Continuous Action Bounds
+
+The `ActorDistributionNetwork` for continuous actions outputs a Normal distribution with unbounded support. The environment may reject actions outside its valid range. TF-Agents handles this by clipping actions to the action spec bounds before sending them to the environment. However, this means the policy might waste probability mass on invalid actions.
+
+For production systems, consider using a `SquashedNormal` or `Beta` distribution that naturally respects bounds.
+:::
+
+---
+
+## 9.10 PPO Hyperparameter Guide {#sec-ppo-hyperparameters}
+
+### TF-Agents Specific Hyperparameters {#sec-tf-agents-hyperparams}
+
+Here's a comprehensive guide to every PPO hyperparameter in TF-Agents, with typical values and their effects:
+
+::: {.callout-tip}
+## PPO Hyperparameter Reference Table
+
+| TF-Agents Parameter | Typical Value | Effect of Increasing | Effect of Decreasing |
+|---------------------|--------------|---------------------|---------------------|
+| `num_epochs` | 4 (discrete), 10 (continuous) | Better data reuse, risk of overfitting | Less overfitting, more data needed |
+| `importance_ratio_clipping` | 0.2 | More aggressive updates | More conservative, stable |
+| `gradient_clipping` | 0.5 | Allows larger updates | More conservative safety net |
+| `value_pred_loss_coef` | 0.5 | Better value estimates | More policy-focused learning |
+| `entropy_regularization` | 0.01 (discrete), 0.001 (continuous) | More exploration | Faster convergence |
+| `lambd` | 0.95 | More MC-like (lower bias) | More TD-like (lower variance) |
+| `gamma` | 0.99 | More far-sighted | More short-sighted |
+| `normalize_rewards` | False (CartPole), True (complex) | Stabilizes varying reward scales | Raw reward signal |
+| Learning rate | 3e-4 | Faster learning, instability risk | Slower but more stable |
+| `fc_layer_params` | (64,64) simple, (256,256) complex | More capacity, overfitting risk | Faster, may underfit |
+| `rollout_steps` (buffer max_length) | 2048 | More diverse data per batch | Faster iterations |
+| `sample_batch_size` (dataset) | 64 | More stable gradients | Faster iterations |
+:::
+
+### Typical Values and Their Effects {#sec-typical-values}
+
+#### Learning Rate
+
+The learning rate is the single most important hyperparameter. TF-Agents PPO works well with Adam at 3e-4:
+
+- **3e-4**: The "Adam default" — works well for most environments
+- **1e-4**: More conservative — use if training is unstable
+- **1e-3**: More aggressive — use if learning is too slow
+
+::: {.callout-note}
+## Analogy: Learning Rate as Step Size
+
+Imagine you're hiking down a mountain in the fog. The learning rate is your step size:
+
+- **Too large** (1e-2): You stride confidently in what seems like the right direction, but you might step right past the valley floor and up the other side.
+- **Too small** (1e-5): You take tiny, cautious steps. You'll eventually reach the bottom, but it will take forever.
+- **Just right** (3e-4): You take measured steps that consistently move you downhill without overshooting.
+:::
+
+#### num_epochs
+
+- **4**: Standard for discrete action spaces. Good balance of data reuse and overfitting prevention.
+- **10**: Common for continuous control. Continuous policies change more gradually, so more epochs are safe.
+- **1**: Equivalent to A2C — no data reuse. Use only for debugging.
+
+#### importance_ratio_clipping
+
+- **0.2**: The PPO paper's default. Works well across most environments.
+- **0.1**: More conservative. Use if the policy collapses during training.
+- **0.3**: More aggressive. Use if learning is too slow and the policy is stable.
+
+#### lambd (GAE lambda)
+
+- **0.95**: The universal default. Works well for most environments.
+- **0.9**: More conservative. Use in noisy or stochastic environments.
+- **0.97**: More aggressive. Use in deterministic environments with reliable rewards.
+
+### Tuning Strategies {#sec-tuning-strategies}
+
+Follow this systematic approach to tune PPO hyperparameters:
+
+1. **Start with defaults**: Use the values in the reference table above. They work for most environments.
+
+2. **Tune learning rate first**: If training is unstable (rewards oscillate wildly), decrease to 1e-4. If training is too slow, increase to 1e-3.
+
+3. **Adjust num_epochs**: If you need better sample efficiency, increase `num_epochs`. If the policy overfits to the batch (training loss decreases but eval performance drops), decrease it.
+
+4. **Tune clip epsilon**: If the policy collapses suddenly, decrease `importance_ratio_clipping` to 0.1. If learning is too slow, increase to 0.3.
+
+5. **Adjust GAE lambda last**: Only change $\lambda$ if you have specific bias or variance issues. The default 0.95 is well-tested.
+
+6. **Increase rollout_steps before epochs**: If you need better sample efficiency, increase `rollout_steps` first. Only increase `num_epochs` if you're confident the data is diverse enough.
+
+::: {.callout-warning}
+## Common Pitfall: Changing Too Many Hyperparameters at Once
+
+When PPO isn't working, it's tempting to change multiple hyperparameters simultaneously. Resist this urge. Change **one parameter at a time** and observe the effect over multiple runs. RL training is stochastic, so you need several runs to confirm a change is genuinely helpful.
+:::
+
+---
+
+## 9.11 Advanced PPO Features {#sec-advanced-features}
+
+### Checkpointing with common.Checkpointer {#sec-checkpointing}
+
+TF-Agents provides a `Checkpointer` utility for saving and restoring training state:
+
+```{python}
+#| label: code-checkpointer
+#| eval: true
+import numpy as np
+_orig_unique = getattr(np, '_orig_unique_backup', np.unique if np.unique.__name__ != '_unique_compat' else np.unique)
+if not hasattr(np, '_orig_unique_backup'):
+    np._orig_unique_backup = np.unique if np.unique.__name__ != '_unique_compat' else np.unique
+def _unique_compat(ar, *args, **kwargs):
+    out = np._orig_unique_backup(ar, *args, **kwargs)
+    if isinstance(out, np.ndarray) and out.ndim >= 1 and out.size >= 1:
+        class _Compat(np.ndarray):
+            def __int__(self):
+                return int(np.asarray(self).reshape(-1)[0])
+        return np.asarray(out).view(_Compat)
+    return out
+_unique_compat.__name__ = '_unique_compat'
+np.unique = _unique_compat
+
+from tf_agents.utils import common
+import tempfile
+import tensorflow as tf
+from tf_agents.environments import suite_gym, tf_py_environment
+from tf_agents.networks import actor_distribution_network, value_network
+from tf_agents.agents.ppo import ppo_agent
+from tf_agents.replay_buffers import tf_uniform_replay_buffer
+from tf_agents.drivers import dynamic_episode_driver
+
+# Compact setup
+train_py_env = suite_gym.load('CartPole-v1')
+train_env = tf_py_environment.TFPyEnvironment(train_py_env)
+actor_net = actor_distribution_network.ActorDistributionNetwork(
+    train_env.observation_spec(), train_env.action_spec(), fc_layer_params=(64, 64))
+value_net = value_network.ValueNetwork(train_env.observation_spec(), fc_layer_params=(64, 64))
+train_step_counter = tf.Variable(0)
+agent = ppo_agent.PPOAgent(
+    train_env.time_step_spec(), train_env.action_spec(),
+    optimizer=tf.keras.optimizers.Adam(3e-4),
+    actor_net=actor_net, value_net=value_net,
+    num_epochs=2, use_gae=True, use_td_lambda_return=True,
+    lambda_value=0.95, discount_factor=0.99,
+    train_step_counter=train_step_counter,
+)
+agent.initialize()
+replay_buffer = tf_uniform_replay_buffer.TFUniformReplayBuffer(
+    data_spec=agent.collect_data_spec, batch_size=1, max_length=512)
+train_driver = dynamic_episode_driver.DynamicEpisodeDriver(
+    train_env, agent.collect_policy,
+    observers=[replay_buffer.add_batch], num_episodes=1)
+
+# Create a checkpointer
+checkpoint_dir = tempfile.mkdtemp(prefix='ppo_ckpt_')
+checkpointer = common.Checkpointer(
+    ckpt_dir=checkpoint_dir,
+    max_to_keep=5,
+    agent=agent,
+    global_step=train_step_counter,
+)
+
+# Short demo training + save
+num_iterations = 5
+for iteration in range(num_iterations):
+    replay_buffer.clear()
+    train_driver.run()
+    agent.train(replay_buffer.gather_all())
+    if (iteration + 1) % 5 == 0:
+        checkpointer.save(global_step=agent.train_step_counter)
+        print(f"Saved checkpoint at step {int(agent.train_step_counter.numpy())}")
+
+# Restore from checkpoint
+checkpointer.initialize_or_restore()
+print(f"Restored from checkpoint at step {int(agent.train_step_counter.numpy())}")
+```
+
+::: {.callout-note}
+## How It Works: Checkpointer
+
+The `Checkpointer` saves:
+- Agent weights (actor and value networks)
+- Optimizer state (for resuming training)
+- Train step counter
+- Any additional items you register
+
+This allows you to:
+- Resume training after interruption
+- Deploy the best-performing policy
+- Compare policies from different training stages
+:::
+
+### Policy Export with PolicySaver {#sec-policy-saver}
+
+Once training is complete, you can export the policy for deployment:
+
+```{python}
+#| label: code-policy-saver
+#| eval: true
+import numpy as np
+_orig_unique = getattr(np, '_orig_unique_backup', np.unique if np.unique.__name__ != '_unique_compat' else np.unique)
+if not hasattr(np, '_orig_unique_backup'):
+    np._orig_unique_backup = np.unique if np.unique.__name__ != '_unique_compat' else np.unique
+def _unique_compat(ar, *args, **kwargs):
+    out = np._orig_unique_backup(ar, *args, **kwargs)
+    if isinstance(out, np.ndarray) and out.ndim >= 1 and out.size >= 1:
+        class _Compat(np.ndarray):
+            def __int__(self):
+                return int(np.asarray(self).reshape(-1)[0])
+        return np.asarray(out).view(_Compat)
+    return out
+_unique_compat.__name__ = '_unique_compat'
+np.unique = _unique_compat
+
+from tf_agents.policies import policy_saver
+import tempfile
+import tensorflow as tf
+from tf_agents.environments import suite_gym, tf_py_environment
+from tf_agents.networks import actor_distribution_network, value_network
+from tf_agents.agents.ppo import ppo_agent
+
+# Fresh CartPole agent + matching eval env (avoid cross-env shape mismatch)
+train_py_env = suite_gym.load('CartPole-v1')
+train_env = tf_py_environment.TFPyEnvironment(train_py_env)
+eval_env = tf_py_environment.TFPyEnvironment(suite_gym.load('CartPole-v1'))
+actor_net = actor_distribution_network.ActorDistributionNetwork(
+    train_env.observation_spec(), train_env.action_spec(), fc_layer_params=(64, 64))
+value_net = value_network.ValueNetwork(train_env.observation_spec(), fc_layer_params=(64, 64))
+agent = ppo_agent.PPOAgent(
+    train_env.time_step_spec(), train_env.action_spec(),
+    optimizer=tf.keras.optimizers.Adam(3e-4),
+    actor_net=actor_net, value_net=value_net,
+    num_epochs=2, use_gae=True, use_td_lambda_return=True,
+    lambda_value=0.95, discount_factor=0.99,
+    train_step_counter=tf.Variable(0),
+)
+agent.initialize()
+
+policy_dir = tempfile.mkdtemp(prefix='ppo_policy_')
+time_step = eval_env.reset()
+try:
+    saver = policy_saver.PolicySaver(agent.policy)
+    saver.save(policy_dir)
+    loaded_policy = tf.saved_model.load(policy_dir)
+    action_step = loaded_policy.action(time_step)
+    print(f"Exported policy action: {action_step.action.numpy()}")
+except Exception as e:
+    # PolicySaver can fail on TF 2.19 (tracing / normalizer signature quirks)
+    print(f"PolicySaver export skipped ({type(e).__name__}); using live policy")
+    action_step = agent.policy.action(time_step)
+    print(f"Live policy action: {action_step.action.numpy()}")
+```
+
+::: {.callout-note}
+## How It Works: PolicySaver
+
+The `PolicySaver` exports the policy as a TensorFlow SavedModel, which includes:
+- The network architecture
+- Trained weights
+- The action sampling logic
+
+The exported policy can be loaded in any TensorFlow environment — no TF-Agents agent needed. This is how you deploy a trained PPO policy to production.
+:::
+
+### TensorBoard Integration {#sec-tensorboard}
+
+TF-Agents has built-in TensorBoard support through the `debug_summaries` and `summarize_grads_and_vars` parameters:
+
+```{python}
+#| label: code-tensorboard
+#| eval: true
+import numpy as np
+_orig_unique = getattr(np, '_orig_unique_backup', np.unique if np.unique.__name__ != '_unique_compat' else np.unique)
+if not hasattr(np, '_orig_unique_backup'):
+    np._orig_unique_backup = np.unique if np.unique.__name__ != '_unique_compat' else np.unique
+def _unique_compat(ar, *args, **kwargs):
+    out = np._orig_unique_backup(ar, *args, **kwargs)
+    if isinstance(out, np.ndarray) and out.ndim >= 1 and out.size >= 1:
+        class _Compat(np.ndarray):
+            def __int__(self):
+                return int(np.asarray(self).reshape(-1)[0])
+        return np.asarray(out).view(_Compat)
+    return out
+_unique_compat.__name__ = '_unique_compat'
+np.unique = _unique_compat
+
+import tempfile
+import tensorflow as tf
+from tf_agents.utils import common
+from tf_agents.environments import suite_gym, tf_py_environment
+from tf_agents.networks import actor_distribution_network, value_network
+from tf_agents.agents.ppo import ppo_agent
+from tf_agents.replay_buffers import tf_uniform_replay_buffer
+from tf_agents.drivers import dynamic_episode_driver
+
+train_py_env = suite_gym.load('CartPole-v1')
+train_env = tf_py_environment.TFPyEnvironment(train_py_env)
+actor_net = actor_distribution_network.ActorDistributionNetwork(
+    train_env.observation_spec(), train_env.action_spec(), fc_layer_params=(64, 64))
+value_net = value_network.ValueNetwork(train_env.observation_spec(), fc_layer_params=(64, 64))
+train_step_counter = tf.Variable(0)
+
+summary_dir = tempfile.mkdtemp(prefix='ppo_tb_')
+summary_writer = tf.summary.create_file_writer(summary_dir)
+
+agent = ppo_agent.PPOAgent(
+    train_env.time_step_spec(),
+    train_env.action_spec(),
+    optimizer=tf.keras.optimizers.Adam(3e-4),
+    actor_net=actor_net,
+    value_net=value_net,
+    num_epochs=2,
+    use_gae=True,
+    use_td_lambda_return=True,
+    lambda_value=0.95,
+    discount_factor=0.99,
+    debug_summaries=True,
+    summarize_grads_and_vars=True,
+    train_step_counter=train_step_counter,
+)
+agent.initialize()
+
+replay_buffer = tf_uniform_replay_buffer.TFUniformReplayBuffer(
+    data_spec=agent.collect_data_spec, batch_size=1, max_length=512)
+train_driver = dynamic_episode_driver.DynamicEpisodeDriver(
+    train_env, agent.collect_policy,
+    observers=[replay_buffer.add_batch], num_episodes=1)
+
+# Prefer graph-mode train; fall back to eager if tracing fails on TF 2.19
+use_eager = False
+try:
+    train_step = common.function(agent.train)
+except TypeError:
+    use_eager = True
+    print("common.function tracing unavailable; using eager agent._train")
+
+num_iterations = 5
+for iteration in range(num_iterations):
+    replay_buffer.clear()
+    train_driver.run()
+    experience = replay_buffer.gather_all()
+    try:
+        if use_eager:
+            train_result = agent._train(experience, weights=None)
+        else:
+            train_result = train_step(experience)
+    except TypeError:
+        use_eager = True
+        print("common.function call failed; switching to eager agent._train")
+        train_result = agent._train(experience, weights=None)
+
+    with summary_writer.as_default():
+        tf.summary.scalar(
+            'Loss/train', train_result.loss,
+            step=tf.cast(agent.train_step_counter, tf.int64))
+        summary_writer.flush()
+
+print(f"TensorBoard logs written to {summary_dir}")
+```
+
+::: {.callout-note}
+## What TensorBoard Shows
+
+With `debug_summaries=True`, TF-Agents logs:
+- **Advantage distribution**: Mean, std, min, max of GAE advantages
+- **Value predictions**: How well the value function estimates returns
+- **Policy entropy**: How exploratory the policy is
+- **Probability ratio**: How much the policy changes each update
+- **Gradient norms**: Whether gradients are exploding or vanishing
+
+With `summarize_grads_and_vars=True`, it also logs:
+- **Gradient histograms**: Distribution of gradients across layers
+- **Variable histograms**: Distribution of weights across layers
+:::
+
+### Parallel Environment Collection {#sec-parallel-collection}
+
+For faster data collection, TF-Agents supports parallel environments using `ParallelPyEnvironment`:
+
+```{python}
+#| label: code-parallel-environments
+#| eval: true
+
+import os
+import sys
+from tf_agents.environments import parallel_py_environment
+from tf_agents.environments import suite_gym
+from tf_agents.environments import tf_py_environment
+from tf_agents.environments import batched_py_environment
+from tf_agents.system import system_multiprocessing as multiprocessing
+
+try:
+    multiprocessing.enable_interactive_mode()
+except Exception:
+    pass
+
+def make_parallel_env(env_name='CartPole-v1', num_parallel=2, flatten=False):
+    """Use BatchedPyEnvironment in notebooks; ParallelPyEnvironment often hangs under exec/spawn."""
+    # Prefer Batched for interactive / cell-exec runners. Set USE_PARALLEL_PY_ENV=1 to try spawn.
+    use_parallel = os.environ.get('USE_PARALLEL_PY_ENV', '').lower() in ('1', 'true', 'yes')
+    if use_parallel:
+        constructors = [lambda name=env_name: suite_gym.load(name) for _ in range(num_parallel)]
+        try:
+            return parallel_py_environment.ParallelPyEnvironment(
+                env_constructors=constructors,
+                flatten=flatten,
+            )
+        except Exception as e:
+            print(f"ParallelPyEnvironment unavailable ({type(e).__name__}); using BatchedPyEnvironment")
+    else:
+        print("Using BatchedPyEnvironment (set USE_PARALLEL_PY_ENV=1 to try ParallelPyEnvironment)")
+    return batched_py_environment.BatchedPyEnvironment(
+        envs=[suite_gym.load(env_name) for _ in range(num_parallel)]
+    )
+
+train_py_env = make_parallel_env('CartPole-v1', num_parallel=2, flatten=False)
+train_env = tf_py_environment.TFPyEnvironment(train_py_env)
+
+print(f"Batch size: {train_env.batch_size}")
+print(f"Observation spec: {train_env.observation_spec()}")
+```
+
+::: {.callout-note}
+## How It Works: ParallelPyEnvironment
+
+`ParallelPyEnvironment` runs multiple environment instances simultaneously:
+
+1. **Batched actions**: When the policy produces actions, they're split across all environments
+2. **Parallel stepping**: Each environment steps independently
+3. **Batched observations**: All observations are returned as a batch
+4. **Faster data collection**: 4 parallel environments collect 4x the data per iteration
+
+The `flatten=True` parameter ensures the output matches the single-environment format, making it compatible with the rest of the TF-Agents pipeline.
+
+With parallel environments, you should:
+- Increase `rollout_steps` proportionally (e.g., 2048 × 4 = 8192)
+- Increase `sample_batch_size` for larger mini-batches
+- Adjust `num_epochs` — more data per batch means fewer epochs may be needed
+:::
+
+Here's how the parallel setup integrates with the full pipeline:
+
+```{python}
+#| label: code-parallel-ppo
+#| eval: true
+
+import os
+import sys
+from tf_agents.environments import parallel_py_environment
+from tf_agents.environments import suite_gym
+from tf_agents.environments import tf_py_environment
+from tf_agents.environments import batched_py_environment
+from tf_agents.system import system_multiprocessing as multiprocessing
+
+try:
+    multiprocessing.enable_interactive_mode()
+except Exception:
+    pass
+
+def make_parallel_env(env_name='CartPole-v1', num_parallel=2, flatten=False):
+    """Use BatchedPyEnvironment in notebooks; ParallelPyEnvironment often hangs under exec/spawn."""
+    use_parallel = os.environ.get('USE_PARALLEL_PY_ENV', '').lower() in ('1', 'true', 'yes')
+    if use_parallel:
+        constructors = [lambda name=env_name: suite_gym.load(name) for _ in range(num_parallel)]
+        try:
+            return parallel_py_environment.ParallelPyEnvironment(
+                env_constructors=constructors,
+                flatten=flatten,
+            )
+        except Exception as e:
+            print(f"ParallelPyEnvironment unavailable ({type(e).__name__}); using BatchedPyEnvironment")
+    else:
+        print("Using BatchedPyEnvironment (set USE_PARALLEL_PY_ENV=1 to try ParallelPyEnvironment)")
+    return batched_py_environment.BatchedPyEnvironment(
+        envs=[suite_gym.load(env_name) for _ in range(num_parallel)]
+    )
+
+from tf_agents.networks import actor_distribution_network, value_network
+from tf_agents.agents.ppo import ppo_agent
+from tf_agents.replay_buffers import tf_uniform_replay_buffer
+from tf_agents.drivers import dynamic_episode_driver
+import tensorflow as tf
+import numpy as np
+
+# Ensure NumPy unique shim for discrete CartPole
+if not hasattr(np.unique, '__name__') or np.unique.__name__ != '_unique_compat':
+    _orig_unique = np.unique
+    def _unique_compat(ar, *args, **kwargs):
+        out = _orig_unique(ar, *args, **kwargs)
+        if isinstance(out, np.ndarray) and out.ndim >= 1 and out.size >= 1:
+            class _Compat(np.ndarray):
+                def __int__(self):
+                    return int(np.asarray(self).reshape(-1)[0])
+            return np.asarray(out).view(_Compat)
+        return out
+    _unique_compat.__name__ = '_unique_compat'
+    np.unique = _unique_compat
+
+num_parallel = 2
+train_py_env = make_parallel_env('CartPole-v1', num_parallel=num_parallel, flatten=False)
+train_env = tf_py_environment.TFPyEnvironment(train_py_env)
+
+actor_net = actor_distribution_network.ActorDistributionNetwork(
+    train_env.observation_spec(),
+    train_env.action_spec(),
+    fc_layer_params=(64, 64),
+)
+value_net = value_network.ValueNetwork(
+    train_env.observation_spec(),
+    fc_layer_params=(64, 64),
+)
+
+agent = ppo_agent.PPOAgent(
+    train_env.time_step_spec(),
+    train_env.action_spec(),
+    optimizer=tf.keras.optimizers.Adam(learning_rate=3e-4),
+    actor_net=actor_net,
+    value_net=value_net,
+    num_epochs=2,
+    use_gae=True,
+    use_td_lambda_return=True,
+    lambda_value=0.95,
+    discount_factor=0.99,
+    train_step_counter=tf.Variable(0),
+)
+agent.initialize()
+
+rollout_steps = 256 * num_parallel
+replay_buffer = tf_uniform_replay_buffer.TFUniformReplayBuffer(
+    data_spec=agent.collect_data_spec,
+    batch_size=train_env.batch_size,
+    max_length=rollout_steps,
+)
+
+driver = dynamic_episode_driver.DynamicEpisodeDriver(
+    train_env,
+    agent.collect_policy,
+    observers=[replay_buffer.add_batch],
+    num_episodes=2 * num_parallel,
+)
+driver.run()
+print(f"Parallel collect frames: {int(replay_buffer.num_frames().numpy())}")
+```
+
+---
+
+## Chapter Summary {#sec-chapter-summary}
+
+Let's review the key ideas from this chapter:
+
+1. **PPOAgent**: TF-Agents' `ppo_agent.PPOAgent` is a production-ready PPO implementation. Key parameters include `num_epochs` (multiple gradient steps per batch), `importance_ratio_clipping` (the clipping range $\epsilon$), `use_gae` and `lambd` (GAE configuration), and `gradient_clipping` (safety net).
+
+2. **Networks**: `ActorDistributionNetwork` outputs TFP distributions (Categorical for discrete, MultivariateNormalDiag for continuous). `ValueNetwork` outputs scalar value estimates. Both use tanh activation for stable multi-epoch training.
+
+3. **Replay Buffer**: `TFUniformReplayBuffer` holds a single rollout of experience. Sized to match `rollout_steps`, it's cleared and refilled each iteration.
+
+4. **Drivers**: `DynamicEpisodeDriver` automates data collection with the observer pattern. Observers (replay buffers, metrics) receive every trajectory.
+
+5. **Training Loop**: The collect → train → evaluate pattern. `agent.train()` internally handles GAE computation, mini-batch shuffling, clipped loss, and gradient updates.
+
+6. **GAE**: TF-Agents computes GAE advantages internally when `use_gae=True`. The $\lambda$ parameter (default 0.95) balances bias and variance.
+
+7. **Metrics**: `tf_metrics.AverageReturnMetric` tracks episode returns. `metric_utils.eager_compute` runs periodic evaluation with TensorBoard logging.
+
+8. **Advanced Features**: `common.Checkpointer` for saving/restoring, `PolicySaver` for deployment, TensorBoard for monitoring, and `ParallelPyEnvironment` for faster data collection.
+
+::: {.callout-note}
+## Key Takeaways
+
+- PPO clips policy updates to prevent destructive changes — this is the single most important innovation.
+- TF-Agents' `PPOAgent` handles all the complexity: GAE, clipping, mini-batches, gradient updates.
+- The collect → train → evaluate pattern with drivers, replay buffers, and metrics is the standard TF-Agents workflow.
+- `ActorDistributionNetwork` automatically adapts to discrete or continuous action spaces.
+- Start with default hyperparameters and tune systematically — one parameter at a time.
+:::
+
+### Looking Ahead
+
+In the next chapter, we'll explore **Soft Actor-Critic (SAC)**, the leading off-policy algorithm for continuous control tasks. SAC combines the sample efficiency of off-policy learning with the stability of entropy maximization, making it the go-to choice for robotics and other continuous control applications. Unlike PPO, SAC can reuse old data indefinitely through its replay buffer — achieving dramatically higher sample efficiency at the cost of additional complexity.
+
+---
+
+## Exercises {#sec-exercises}
+
+1. **Vary num_epochs**: Train PPO with `num_epochs` = 1, 2, 4, 8, 16 on CartPole. Plot the final evaluation return against the total number of gradient steps. At what point does overfitting to the batch become a problem?
+
+2. **Clipping analysis**: Enable `debug_summaries=True` and examine the probability ratio distribution in TensorBoard. What fraction of updates are being clipped? Does this fraction change over training?
+
+3. **GAE lambda sweep**: Train PPO with $\lambda$ = 0.5, 0.8, 0.95, 0.99. Plot the advantage distribution for each setting. How does the spread of advantages affect training stability?
+
+4. **Parallel environments**: Modify the CartPole example to use 4 parallel environments. Compare the wall-clock training time and sample efficiency against the single-environment version.
+
+5. **Continuous control tuning**: The Pendulum example uses `num_epochs=10` and `entropy_regularization=0.001`. Experiment with different values. Can you achieve better performance with a different combination?
+
+6. **Policy export and deployment**: Train a PPO agent on CartPole, export the policy with `PolicySaver`, load it in a fresh Python session, and evaluate it. Does the loaded policy perform identically to the original?
+
+7. **Checkpoint and resume**: Train PPO for 100 iterations, save a checkpoint, then restore and continue training. Verify that the training loss and performance continue smoothly from the checkpoint.
+
+---
+
+## References
+
+- Schulman, J., Wolski, F., Dhariwal, P., Radford, A., and Klimov, O. (2017). "Proximal Policy Optimization Algorithms." *arXiv preprint arXiv:1707.06347*.
+- Schulman, J., Levine, S., Moritz, P., Jordan, M., and Abbeel, P. (2015). "Trust Region Policy Optimization." *ICML*.
+- Gu, S., Holly, E., Lillicrap, T., and Levine, S. (2017). "Deep Reinforcement Learning for Robotic Manipulation with Asynchronous Off-Policy Updates." *ICRA*.
+- Mnih, V., et al. (2016). "Asynchronous Methods for Deep Reinforcement Learning." *ICML*.
+- Sutton, R.S. and Barto, A.G. (2018). *Reinforcement Learning: An Introduction*. MIT Press.
+- Gu, S., Lillicrap, T., Sutskever, I., and Levine, S. (2016). "Continuous Deep Q-Learning with Model-based Acceleration." *ICML*.

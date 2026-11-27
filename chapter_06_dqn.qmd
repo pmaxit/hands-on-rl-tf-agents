@@ -1,0 +1,1322 @@
+
+---
+title: "Chapter 6: Deep Q-Networks (DQN) with TF-Agents"
+author: "Hands-On Reinforcement Learning with TF-Agents"
+format: 
+  html:
+    toc: true
+    toc-depth: 3
+    number-sections: true
+  pdf:
+    documentclass: report
+    number-sections: true
+---
+
+# Deep Q-Networks (DQN) with TF-Agents
+
+> *In Chapter 5, we built Q-Learning from scratch and watched it master simple grid-world environments. The Q-table was our agent's memory --- a neat little spreadsheet that stored the value of every state-action pair. But what happens when the state space isn't a tidy 4x4 grid? What if it's the pixel screen of an Atari game, with over 10^100^ possible frames? You'd need a Q-table larger than the observable universe. This chapter introduces Deep Q-Networks (DQN) using TF-Agents --- the production-grade library that handles every moving part so you can focus on architecture and results.*
+
+## 6.1 The CartPole Problem {#sec-cartpole}
+
+### When Q-Tables Break
+
+Imagine you're a waiter trying to balance a tray on your fingertip. The tray tilts left, you shift right. It tilts right, you shift left. You keep making tiny corrections to keep it level. That's essentially what CartPole asks our agent to do.
+
+CartPole is one of the most beloved environments in reinforcement learning, and for good reason. It's simple enough to understand in seconds, yet complex enough to require real skill. Here's the setup:
+
+- A cart slides along a frictionless track.
+- A pole is hinged to the top of the cart.
+- The agent can push the cart **left** (action 0) or **right** (action 1).
+- The goal: keep the pole upright for as long as possible.
+
+::: {.callout-note}
+## The CartPole State
+
+The state at each timestep is a vector of four continuous numbers:
+
+| Index | Observation           | Meaning                                  |
+|-------|-----------------------|------------------------------------------|
+| 0     | Cart position         | Where the cart is on the track           |
+| 1     | Cart velocity         | How fast the cart is moving              |
+| 2     | Pole angle            | How far the pole is from vertical        |
+| 3     | Pole angular velocity | How fast the pole is rotating            |
+
+:::
+
+The reward is +1 for every timestep the pole stays upright. The episode ends when the pole tilts more than 15 degrees from vertical or the cart moves off the screen. The maximum possible reward in CartPole-v1 is 500.
+
+Let's look at the environment in code:
+
+```{python}
+#| label: code-cartpole-env
+#| eval: true
+# TF-Agents / NumPy 2.x compatibility helpers
+import os
+os.environ.setdefault('TF_CPP_MIN_LOG_LEVEL', '2')
+os.environ.setdefault('TF_USE_LEGACY_KERAS', '1')
+import numpy as np
+_orig_unique = np.unique
+def _unique_compat(ar, *args, **kwargs):
+    out = _orig_unique(ar, *args, **kwargs)
+    if isinstance(out, np.ndarray) and out.ndim >= 1 and out.size >= 1:
+        class _Compat(np.ndarray):
+            def __int__(self):
+                return int(np.asarray(self).reshape(-1)[0])
+        return np.asarray(out).view(_Compat)
+    return out
+np.unique = _unique_compat
+
+import gymnasium as gym
+
+env = gym.make('CartPole-v1')
+print(f"Observation space: {env.observation_space}")
+# Box(4,) --- four continuous values
+print(f"Action space: {env.action_space}")
+# Discrete(2) --- push left or right
+```
+
+The key observation here is that the state space is **continuous**. The cart position isn't one of five discrete squares --- it's a real number that can take on infinitely many values. If we tried to discretize each of the four dimensions into just 100 bins, we'd need 100^4^ = 100 million table entries. And that's for a *simple* environment. Real problems have state spaces that are literally uncountable.
+
+### Why Neural Networks?
+
+::: {.callout-note}
+## Key Insight: Generalization
+
+Think of it this way: a Q-table is like a phone book --- it lists every name (state) and phone number (action value) explicitly. It works great for a small town. But for a country of 300 million people, you don't memorize every entry; you learn *patterns*. "Area code 415 means San Francisco." "Numbers starting with 555 are fictional." You generalize from what you've seen to what you haven't.
+:::
+
+A neural network does exactly this. Instead of storing a separate entry for every possible state, it learns a **function** that maps states to Q-values:
+
+$$Q(s, a) \approx \text{NeuralNetwork}(s, a)$$
+
+The network takes a state as input and outputs a Q-value for each possible action. When it encounters a state it has never seen before, it doesn't panic --- it uses what it has learned about similar states to make a reasonable guess. This is **generalization**, and it's the superpower that lets DQN handle environments with infinite state spaces.
+
+::: {.callout-warning}
+## Common Pitfall: The Curse of Dimensionality
+
+Beginners often try to discretize continuous state spaces into grids. This works for 2-3 dimensions but explodes exponentially. With 10 dimensions and just 10 bins each, you need 10^10^ entries. Neural networks sidestep this entirely by learning a compact function approximation instead of a lookup table.
+:::
+
+## 6.2 TF-Agents Environment Setup {#sec-tf-agents-env}
+
+### Loading CartPole with suite_gym
+
+TF-Agents provides its own environment loading system through `suite_gym`. This module is a thin wrapper around Gymnasium that adds TF-Agents-specific metadata and ensures environments conform to the library's expectations.
+
+```{python}
+#| label: code-suite-gym-load
+#| eval: true
+from tf_agents.environments import suite_gym
+
+# Load CartPole through TF-Agents' suite
+train_py_env = suite_gym.load('CartPole-v1')
+```
+
+The `suite_gym.load()` function does more than just call `gymnasium.make()`. It wraps the environment to expose **specs** --- structured descriptions of what the environment's observations, actions, rewards, and time steps look like. These specs are the foundation of TF-Agents' type-safe design. Every component downstream --- networks, agents, replay buffers --- reads these specs to configure themselves automatically.
+
+::: {.callout-note}
+## What Are Specs?
+
+A **spec** in TF-Agents is like a blueprint. It describes the shape, data type, and valid range of tensors without actually holding any data. Think of it as the difference between a recipe (the spec) and the actual cake (the tensor). The `observation_spec()` tells you "I will give you a float32 vector of length 4." The `action_spec()` tells you "I expect an integer between 0 and 1." Components read these specs to wire themselves up correctly, so you never have to manually count dimensions or guess data types.
+:::
+
+### Wrapping with TFPyEnvironment
+
+The raw Python environment from `suite_gym` runs in Python's eager mode. But TF-Agents is designed to work with TensorFlow's graph execution for performance. The `TFPyEnvironment` class bridges this gap:
+
+```{python}
+#| label: code-tfpy-environment
+#| eval: true
+from tf_agents.environments import tf_py_environment
+
+# Wrap the Python environment for TensorFlow compatibility
+train_env = tf_py_environment.TFPyEnvironment(train_py_env)
+```
+
+`TFPyEnvironment` converts Gymnasium's numpy arrays into TensorFlow tensors, wraps observations in `TimeStep` objects, and allows the environment to run inside `@tf.function` graphs. It's the adapter that lets TensorFlow talk to Python-based environments.
+
+### Understanding Environment Specs
+
+Once wrapped, you can inspect the environment's specs:
+
+```{python}
+#| label: code-env-specs
+#| eval: true
+print("Time step spec:", train_env.time_step_spec())
+print("Action spec:", train_env.action_spec())
+print("Observation spec:", train_env.observation_spec())
+```
+
+For CartPole, the output looks like:
+
+```
+Time step spec: TimeStep(
+    step_type=TensorSpec(shape=(), dtype=tf.int32),
+    reward=TensorSpec(shape=(), dtype=tf.float32),
+    discount=BoundedTensorSpec(shape=(), dtype=tf.float32, ...),
+    observation=TensorSpec(shape=(4,), dtype=tf.float32)
+)
+Action spec: BoundedTensorSpec(shape=(), dtype=tf.int32, minimum=0, maximum=1)
+Observation spec: TensorSpec(shape=(4,), dtype=tf.float32)
+```
+
+These specs are the DNA of your RL pipeline. The `DqnAgent` reads `time_step_spec()` to know what observations look like and `action_spec()` to know how many actions exist. The `QNetwork` reads the observation spec to size its input layer and the action spec to size its output layer. The replay buffer reads the agent's `collect_data_spec` to know what shape of data to store. Everything connects through specs.
+
+### Creating Parallel Environments
+
+Training a single environment at a time is slow. TF-Agents supports running multiple environment instances in parallel, which collects more diverse experience per step and smooths out the training signal.
+
+```{python}
+#| label: code-parallel-envs
+#| eval: true
+from tf_agents.environments import parallel_py_environment, batched_py_environment
+from tf_agents.system import multiprocessing as tf_mp
+
+# Needed for ParallelPyEnvironment under notebooks
+try:
+    tf_mp.enable_interactive_mode()
+except Exception:
+    pass
+
+# Create 4 parallel CartPole environments (constructors, not instances)
+num_parallel_environments = 4
+try:
+    parallel_py_env = parallel_py_environment.ParallelPyEnvironment(
+        env_constructors=[lambda: suite_gym.load('CartPole-v1')] * num_parallel_environments,
+        flatten=True,
+    )
+except Exception as e:
+    # Fallback when process spawning is unavailable (some notebook/exec hosts)
+    print(f"ParallelPyEnvironment unavailable ({type(e).__name__}); using BatchedPyEnvironment")
+    parallel_py_env = batched_py_environment.BatchedPyEnvironment(
+        envs=[suite_gym.load('CartPole-v1') for _ in range(num_parallel_environments)]
+    )
+
+parallel_env = tf_py_environment.TFPyEnvironment(parallel_py_env)
+
+print(f"Batch size: {parallel_env.batch_size}")
+# Batch size: 4
+parallel_env.close()
+if hasattr(parallel_py_env, 'close'):
+    parallel_py_env.close()
+
+# Restore a single env for the rest of the chapter's training cells
+train_py_env = suite_gym.load('CartPole-v1')
+train_env = tf_py_environment.TFPyEnvironment(train_py_env)
+```
+
+When you use parallel environments, the `batch_size` property reflects the number of environments. This batch size flows downstream: the replay buffer uses it, the data collection drivers use it, and the training pipeline expects it. It's one of those elegant design choices in TF-Agents where a single configuration ripples through the entire system.
+
+::: {.callout-tip}
+## Pro Tip: Separate Train and Eval Environments
+
+Always create a separate environment for evaluation. The training environment is used with an exploratory policy (epsilon-greedy), while the evaluation environment should run the greedy policy to measure true performance. Mixing them gives you a contaminated metric.
+
+```{python}
+#| label: code-separate-envs
+#| eval: true
+eval_py_env = suite_gym.load('CartPole-v1')
+eval_env = tf_py_environment.TFPyEnvironment(eval_py_env)
+```
+:::
+
+## 6.3 Building the Q-Network with TF-Agents {#sec-q-network}
+
+### The QNetwork Class
+
+TF-Agents provides `q_network.QNetwork`, a ready-made neural network that maps observations to Q-values. You don't need to build the architecture from scratch --- you just specify the hidden layer sizes.
+
+```{python}
+#| label: code-q-network-basic
+#| eval: true
+from tf_agents.networks import q_network
+
+fc_layer_params = (64, 64)  # Two hidden layers, 64 units each
+
+q_net = q_network.QNetwork(
+    train_env.observation_spec(),
+    train_env.action_spec(),
+    fc_layer_params=fc_layer_params
+)
+```
+
+### How QNetwork Works Internally
+
+When you instantiate a `QNetwork`, here's what happens under the hood:
+
+1. **Input sizing**: The network reads `observation_spec()` to determine the input dimension. For CartPole, this is `(4,)` --- a 4-element float32 vector.
+2. **Hidden layers**: The `fc_layer_params` tuple defines a sequence of fully-connected (dense) layers. Each entry creates a `tf.keras.layers.Dense` layer with ReLU activation. So `(64, 64)` produces two hidden layers: Dense(64, relu) -> Dense(64, relu).
+3. **Output layer**: The network automatically adds a final Dense layer with **linear activation** (no activation function). The number of output units is determined from `action_spec()`. For CartPole's `Discrete(2)`, this is 2 units.
+
+The full architecture looks like:
+
+| Layer | Units | Activation | Role |
+|-------|-------|------------|------|
+| Input | 4 | --- | Receives cart position, velocity, pole angle, angular velocity |
+| Hidden 1 | 64 | ReLU | First nonlinear transformation of the state |
+| Hidden 2 | 64 | ReLU | Second nonlinear transformation for complex patterns |
+| Output | 2 | Linear | Produces Q-values for "push left" and "push right" |
+
+::: {.callout-note}
+## Why Linear Activation on the Output?
+
+We use a **linear** activation (no squashing) on the output layer because Q-values can be any real number --- positive or negative, large or small. Squashing them through a sigmoid or tanh would artificially constrain what the network can represent. The network needs to express that an action could be worth -100 or +1000, and nonlinear activations would clip these values.
+:::
+
+### The fc_layer_params Pattern
+
+The `fc_layer_params` pattern is used throughout TF-Agents, not just in QNetwork. It appears in `actor_network.ActorNetwork`, `critic_network.CriticNetwork`, and many others. The pattern is simple: a tuple of integers, where each integer specifies the number of units in a fully-connected layer.
+
+```{python}
+#| label: code-fc-layer-patterns
+#| eval: true
+# Shallow network: one hidden layer
+fc_layer_params = (128,)
+
+# Standard network: two hidden layers
+fc_layer_params = (64, 64)
+
+# Deep network: three hidden layers
+fc_layer_params = (256, 256, 128)
+
+# Wide network: large hidden layers
+fc_layer_params = (512, 512)
+```
+
+This design separates the *architecture decision* (how many layers, how wide) from the *implementation details* (creating Dense layers, wiring them together). You think in terms of layer sizes; TF-Agents handles the Keras plumbing.
+
+### Processing an Observation
+
+When you feed an observation through the QNetwork, here's the data flow:
+
+```{python}
+#| label: code-q-network-forward
+#| eval: true
+import tensorflow as tf
+
+# Create a batched observation (batch_size=1, observation_dim=4)
+fake_obs = tf.constant([[0.0, 0.0, 0.1, 0.0]], dtype=tf.float32)
+
+# Forward pass through the Q-network
+q_values, _ = q_net(fake_obs, step_type=tf.constant([0]))
+print(f"Q-values: {q_values.numpy()}")
+# e.g., [[-0.12,  0.34]]
+print(f"Greedy action: {tf.argmax(q_values, axis=1).numpy()}")
+# e.g., [1] (push right)
+```
+
+Notice the `step_type` argument. TF-Agents networks accept an optional `step_type` tensor that indicates whether this is the first, middle, or last step of an episode. For QNetwork, this is typically unused (the network ignores it), but the interface is standardized across all TF-Agents networks so they can be swapped interchangeably.
+
+The network returns a tuple: `(q_values, network_state)`. The `q_values` tensor has shape `(batch_size, num_actions)`. The `network_state` is used by recurrent networks (RNNs) to carry hidden state between timesteps; for feedforward QNetworks, it's an empty tuple.
+
+::: {.callout-warning}
+## Common Pitfall: Uninitialized Networks
+
+A freshly created QNetwork outputs essentially random Q-values. Early in training, the "best" action is meaningless --- which is why DQN starts with high exploration and gradually shifts toward exploitation as the network learns. Don't expect sensible Q-values until the network has seen thousands of training steps.
+:::
+
+## 6.4 Creating the DQN Agent {#sec-dqn-agent}
+
+### The DqnAgent Constructor
+
+The `dqn_agent.DqnAgent` class is the centerpiece of TF-Agents' DQN implementation. It bundles together the Q-network, target network, optimizer, replay buffer interface, exploration policy, and training logic into a single object.
+
+```{python}
+#| label: code-dqn-agent-constructor
+#| eval: true
+from tf_agents.agents.dqn import dqn_agent
+from tf_agents.utils import common
+import tensorflow as tf
+
+optimizer = tf.keras.optimizers.Adam(learning_rate=1e-3)
+train_step_counter = tf.Variable(0)
+
+agent = dqn_agent.DqnAgent(
+    train_env.time_step_spec(),
+    train_env.action_spec(),
+    q_network=q_net,
+    optimizer=optimizer,
+    td_errors_loss_fn=common.element_wise_squared_loss,
+    gamma=0.99,
+    train_step_counter=train_step_counter,
+    epsilon_greedy=0.1,
+    n_step_update=1,
+    target_update_tau=0.05,
+    target_update_period=200,
+)
+
+agent.initialize()
+```
+
+Let's dissect every parameter.
+
+### Parameter Reference
+
+| Parameter | Value | Meaning |
+|-----------|-------|---------|
+| `time_step_spec` | `train_env.time_step_spec()` | Describes the shape and type of observations, rewards, and step types |
+| `action_spec` | `train_env.action_spec()` | Describes the action space (discrete, bounded) |
+| `q_network` | `q_net` | The neural network that maps states to Q-values |
+| `optimizer` | `Adam(1e-3)` | The gradient descent optimizer |
+| `td_errors_loss_fn` | `element_wise_squared_loss` | Loss function for TD errors (can also use `common.element_wise_huber_loss`) |
+| `gamma` | `0.99` | Discount factor for future rewards |
+| `train_step_counter` | `tf.Variable(0)` | A TensorFlow variable that tracks total training steps |
+| `epsilon_greedy` | `0.1` | Probability of taking a random action during collection |
+| `n_step_update` | `1` | Number of steps for the TD target (1 = standard, >1 = n-step DQN) |
+| `target_update_tau` | `0.05` | Soft update coefficient: `target = tau * Q + (1 - tau) * target` |
+| `target_update_period` | `200` | Update the target network every 200 training steps |
+
+### How DqnAgent Manages Two Networks
+
+Internally, `DqnAgent` maintains **two copies** of the Q-network:
+
+1. **The training network** (`self._q_network`): This is the network you passed in. Its weights are updated by gradient descent during every training step.
+2. **The target network** (`self._target_q_network`): A copy of the training network, created automatically during `agent.initialize()`. Its weights are updated less frequently, using either hard copies or soft interpolation.
+
+::: {.callout-note}
+## Why Two Networks? The Moving Target Problem
+
+Imagine you're learning to play tennis by watching recordings of yourself from last week. The recording doesn't change while you practice --- it's a stable reference point. Every so often, you make a new recording. This way, you're always comparing yourself to a slightly older version, which gives you a consistent benchmark to improve against.
+
+Without a target network, the Q-network tries to predict its own predictions. The target for updating Q(s, a) depends on Q(s', a'), which is computed by the *same* network. Every gradient update shifts both the prediction and the target simultaneously, creating a feedback loop that can cause Q-values to diverge to infinity or oscillate wildly. The target network breaks this loop by providing a temporarily frozen reference.
+:::
+
+### Epsilon-Greedy Exploration
+
+The `DqnAgent` exposes two policies:
+
+- **`agent.policy`**: The **greedy** policy. Always picks the action with the highest Q-value. Used for evaluation.
+- **`agent.collect_policy`**: The **epsilon-greedy** policy. With probability `epsilon_greedy`, picks a random action. Used for data collection during training.
+
+```{python}
+#| label: code-agent-policies
+#| eval: true
+# Greedy policy --- always picks the best action
+print("Evaluation policy:", agent.policy)
+
+# Epsilon-greedy policy --- explores randomly 10% of the time
+print("Collection policy:", agent.collect_policy)
+```
+
+The epsilon value is fixed at construction time. If you want decaying epsilon (starting at 1.0 and decreasing over time), you need to wrap the collect policy or manage epsilon externally. TF-Agents' design separates the *policy* (what action to take) from the *schedule* (how epsilon changes), giving you flexibility but requiring a bit more wiring.
+
+### TD Error Computation
+
+When you call `agent.train(experience)`, the agent internally:
+
+1. Extracts states, actions, rewards, next_states, and done flags from the experience batch.
+2. Computes Q-values for the taken actions using the **training network**.
+3. Computes the TD target using the **target network**: `r + gamma * max_a' Q_target(s', a') * (1 - done)`.
+4. Calculates the loss using `td_errors_loss_fn` (squared error or Huber loss).
+5. Computes gradients and applies them via the optimizer.
+6. Returns a `LossInfo` object containing the loss value.
+
+All of this is wrapped in a `@tf.function` for graph-mode execution, which means it runs at near-C speed after the first call.
+
+### Target Network Updates
+
+TF-Agents uses **soft updates** by default. Every `target_update_period` training steps, the target network's weights are blended toward the training network's weights:
+
+```
+target_weights = tau * training_weights + (1 - tau) * target_weights
+```
+
+With `tau=0.05`, the target network absorbs 5% of the training network's weights at each update. This creates a smooth, slowly-tracking copy that changes gradually rather than jumping abruptly (as hard updates do). The soft update formula is implemented in `common.soft_variables_update()`.
+
+### What initialize() Does
+
+Calling `agent.initialize()` is essential. It performs several setup tasks:
+
+1. **Creates the target network**: Copies the Q-network's architecture and initializes the target network's weights to match.
+2. **Creates internal variables**: Sets up counters, accumulators, and other state that the agent needs during training.
+3. **Builds the network**: Runs a dummy forward pass through the Q-network to initialize all Keras weights. Without this, the network's weights would be uninitialized, and the first training call would fail.
+
+::: {.callout-warning}
+## Common Pitfall: Forgetting initialize()
+
+If you skip `agent.initialize()`, the target network won't be created and the Q-network's weights won't be built. The first call to `agent.train()` will crash with an error about uninitialized variables. Always call `initialize()` after constructing the agent and before any training or data collection.
+:::
+
+## 6.5 TF-Agents Replay Buffer {#sec-replay-buffer}
+
+### The TFUniformReplayBuffer
+
+TF-Agents provides `tf_uniform_replay_buffer.TFUniformReplayBuffer`, a TensorFlow-native replay buffer that stores data as tensors rather than Python lists. This enables GPU acceleration, parallel data loading, and seamless integration with `@tf.function` graphs.
+
+```{python}
+#| label: code-replay-buffer
+#| eval: true
+from tf_agents.replay_buffers import tf_uniform_replay_buffer
+
+replay_buffer = tf_uniform_replay_buffer.TFUniformReplayBuffer(
+    data_spec=agent.collect_data_spec,
+    batch_size=train_env.batch_size,
+    max_length = 5000
+)
+```
+
+### Why data_spec=agent.collect_data_spec
+
+This is one of the most elegant design patterns in TF-Agents. The `collect_data_spec` is a nested structure of `TensorSpec` objects that describes exactly what a single step of collected data looks like. It includes:
+
+- `step_type`: Whether this is the first, middle, or last step of an episode.
+- `observation`: The environment observation (shape `(4,)` for CartPole).
+- `action`: The action taken.
+- `policy_info`: Metadata from the policy (like the Q-values used for action selection).
+- `reward`: The reward received.
+- `discount`: The discount factor.
+- `next_step_type`: The step type of the next timestep.
+
+By passing `agent.collect_data_spec` to the replay buffer, you're telling it: "Store exactly the kind of data that this agent collects." The buffer doesn't need to know about CartPole specifically --- it reads the spec from the agent, which read it from the environment. The specs chain together like a type system, ensuring every component agrees on data shapes.
+
+::: {.callout-note}
+## The Spec Chain
+
+```
+Environment.observation_spec()  -->  QNetwork reads it to size its layers
+Environment.action_spec()      -->  DqnAgent reads it to know num_actions
+DqnAgent.collect_data_spec     -->  ReplayBuffer reads it to know data shape
+ReplayBuffer.as_dataset()      -->  Training pipeline reads it to parse batches
+```
+
+Every component reads specs from its upstream neighbor. You configure the environment, and everything else auto-configures itself.
+:::
+
+### Batch Size and Max Length
+
+The `batch_size` parameter must match the environment's batch size. For a single environment, this is 1. For 4 parallel environments, this is 4. The replay buffer stores data in a structure of shape `(batch_size, max_length, ...)`, meaning each parallel environment gets its own circular buffer of `max_length` entries.
+
+The `max_length` parameter sets the capacity of each individual buffer. When a buffer fills up, new transitions overwrite the oldest ones. For CartPole, 100,000 transitions is more than enough. For complex environments like Atari, you might use 1,000,000.
+
+### The as_dataset() Pattern
+
+The most important method on the replay buffer is `as_dataset()`. It converts the buffer into a `tf.data.Dataset` that yields batches of experience for training:
+
+```{python}
+#| label: code-as-dataset
+#| eval: true
+from tf_agents.policies import random_tf_policy
+from tf_agents.drivers import dynamic_step_driver
+
+# Seed the buffer before as_dataset() — sampling an empty buffer fails
+_seed_policy = random_tf_policy.RandomTFPolicy(
+    train_env.time_step_spec(),
+    train_env.action_spec()
+)
+dynamic_step_driver.DynamicStepDriver(
+    train_env,
+    _seed_policy,
+    observers=[replay_buffer.add_batch],
+    num_steps=64
+).run()
+
+dataset = replay_buffer.as_dataset(
+    sample_batch_size=64,
+    num_steps=2,
+    num_parallel_calls=3
+).prefetch(3)
+
+iterator = iter(dataset)
+experience, _ = next(iterator)
+```
+
+Let's understand each parameter:
+
+| Parameter | Value | Meaning |
+|-----------|-------|---------|
+| `sample_batch_size` | `64` | Number of transitions per training batch |
+| `num_steps` | `2` | Number of consecutive timesteps per sample (needed for TD: s and s') |
+| `num_parallel_calls` | `3` | Number of parallel threads for sampling |
+
+The returned dataset yields tuples of `(experience, buffer_info)`. The `experience` is a `Trajectory` object containing all the fields from `collect_data_spec`. The `buffer_info` contains metadata about the buffer state (like how full it is).
+
+The `num_steps=2` is critical. A single timestep only gives you the current state. To compute a TD target, you need both the current state *and* the next state. Setting `num_steps=2` ensures each sample contains two consecutive timesteps, giving the agent everything it needs for one-step TD learning.
+
+### Adding Data with add_batch
+
+The replay buffer's `add_batch()` method adds a batch of trajectories:
+
+```{python}
+#| label: code-add-batch
+#| eval: true
+from tf_agents.trajectories import trajectory
+
+# Collect one transition to demonstrate add_batch
+time_step = train_env.reset()
+action_step = agent.collect_policy.action(time_step)
+next_time_step = train_env.step(action_step.action)
+traj = trajectory.from_transition(time_step, action_step, next_time_step)
+# traj has shape (batch_size, ...) matching collect_data_spec
+replay_buffer.add_batch(traj)
+```
+
+This is typically called by a **driver** (see Section 6.6), which handles the environment interaction and trajectory creation automatically. But you can also call it manually for custom data collection or for seeding the buffer with expert demonstrations.
+
+::: {.callout-tip}
+## Pro Tip: Buffer Size Matters
+
+A larger replay buffer stores more diverse experience but takes longer to fill. For CartPole, 10,000-100,000 transitions is plenty. For complex environments like Atari, buffers of 100,000 to 1,000,000 are common. The buffer should be large enough to hold several episodes' worth of diverse experience, but not so large that the agent trains on stale data from early in training.
+:::
+
+## 6.6 Automatic Data Collection with Drivers {#sec-drivers}
+
+### The Driver Pattern
+
+Manually stepping through environments, packaging trajectories, and adding them to the replay buffer is tedious and error-prone. TF-Agents provides **drivers** that automate this entire process. A driver takes a policy and an environment, runs the policy to collect steps, and pushes the resulting trajectories to observers (like the replay buffer).
+
+Think of a driver as a chauffeur. You tell it where to go (the policy), who to pick up (the environment), and where to drop things off (the observers). Then it handles all the driving.
+
+### DynamicStepDriver
+
+The `DynamicStepDriver` is the most commonly used driver for TensorFlow environments. It runs for a configurable number of steps and calls observers with each trajectory.
+
+```{python}
+#| label: code-dynamic-step-driver
+#| eval: true
+from tf_agents.drivers import dynamic_step_driver
+from tf_agents.metrics import tf_metrics
+
+train_metrics = [
+    tf_metrics.AverageReturnMetric(batch_size=train_env.batch_size),
+    tf_metrics.AverageEpisodeLengthMetric(batch_size=train_env.batch_size),
+]
+
+driver = dynamic_step_driver.DynamicStepDriver(
+    train_env,
+    agent.collect_policy,
+    observers=[replay_buffer.add_batch] + train_metrics,
+    num_steps=1  # Collect one step per driver.run() call
+)
+```
+
+The key components:
+
+- **`train_env`**: The TF-Agents environment to interact with.
+- **`agent.collect_policy`**: The epsilon-greedy policy that decides which actions to take.
+- **`observers`**: A list of callables that receive each trajectory. The replay buffer's `add_batch` method is the most common observer, but you can also add metrics, loggers, or custom callbacks.
+- **`num_steps`**: How many environment steps to take per `driver.run()` call.
+
+### The Observer Pattern
+
+Observers are the glue that connects data collection to downstream components. When the driver collects a trajectory, it calls each observer with that trajectory:
+
+```python
+for observer in observers:
+    observer(trajectory)
+```
+
+The replay buffer's `add_batch` method is an observer. So are metric objects like `tf_metrics.AverageReturnMetric`. By composing observers into a list, you get a clean pipeline:
+
+```{python}
+#| label: code-observers-list
+#| eval: true
+from tf_agents.metrics import tf_metrics
+
+train_metrics = [
+    tf_metrics.AverageReturnMetric(batch_size=train_env.batch_size),
+    tf_metrics.AverageEpisodeLengthMetric(batch_size=train_env.batch_size),
+]
+
+driver = dynamic_step_driver.DynamicStepDriver(
+    train_env,
+    agent.collect_policy,
+    observers=[replay_buffer.add_batch] + train_metrics,
+    num_steps=1
+)
+```
+
+Now every time the driver collects a step, two things happen automatically: the trajectory goes into the replay buffer, and the metrics are updated. You don't write any of this plumbing yourself.
+
+### Seeding the Buffer with RandomTFPolicy
+
+Before training begins, the replay buffer needs some initial data. The standard approach is to run a random policy through a driver to fill the buffer with diverse, untrained experience.
+
+```{python}
+#| label: code-seed-buffer
+#| eval: true
+from tf_agents.policies import random_tf_policy
+
+random_policy = random_tf_policy.RandomTFPolicy(
+    train_env.time_step_spec(),
+    train_env.action_spec()
+)
+
+# Use a driver to seed the buffer with random experience
+initial_collect_driver = dynamic_step_driver.DynamicStepDriver(
+    train_env,
+    random_policy,
+    observers=[replay_buffer.add_batch],
+    num_steps = 32  # Collect 100 random transitions
+)
+
+initial_collect_driver.run()
+```
+
+This is cleaner and more idiomatic than manually calling `collect_step()` in a loop. The driver handles all the environment stepping, trajectory creation, and buffer addition.
+
+### PyDriver for Python Environments
+
+If you're working with a Python environment (not a `TFPyEnvironment`), use `py_driver.PyDriver` instead:
+
+```{python}
+#| label: code-py-driver
+#| eval: true
+from tf_agents.drivers import py_driver
+from tf_agents.policies import py_tf_eager_policy
+
+# PyDriver needs a PyEnvironment + a Python-compatible policy wrapper
+py_policy = py_tf_eager_policy.PyTFEagerPolicy(
+    agent.collect_policy, use_tf_function=True
+)
+# Observers receive unbatched trajectories; skip TF replay buffer here
+py_driver_obj = py_driver.PyDriver(
+    train_py_env,
+    py_policy,
+    observers=[],
+    max_steps=20
+)
+
+py_driver_obj.run(train_py_env.reset())
+```
+
+`PyDriver` operates on raw Python environments and returns `(time_step, policy_state)` tuples. It's useful when you want to stay in eager mode or when your environment doesn't support TensorFlow wrapping. Wrap TF policies with `PyTFEagerPolicy` so batch dimensions match.
+
+## 6.7 The TF-Agents Training Loop {#sec-training-loop}
+
+### The Collect-Sample-Train Pattern
+
+The TF-Agents training loop follows a clean three-step pattern:
+
+1. **Collect**: Run the driver to gather new experience from the environment.
+2. **Sample**: Draw a batch of experience from the replay buffer.
+3. **Train**: Pass the batch to `agent.train()` to update the Q-network.
+
+```{python}
+#| label: code-training-loop-basic
+#| eval: true
+num_iterations = 30
+collect_steps_per_iteration = 1
+
+# Create the data pipeline
+dataset = replay_buffer.as_dataset(
+    sample_batch_size=64,
+    num_steps=2,
+    num_parallel_calls=3
+).prefetch(3)
+
+iterator = iter(dataset)
+
+for iteration in range(num_iterations):
+    # Step 1: Collect one step of experience
+    driver.run()
+
+    # Step 2: Sample a batch from the replay buffer
+    experience, _ = next(iterator)
+
+    # Step 3: Train the agent
+    train_loss = agent.train(experience).loss
+```
+
+This pattern is the heartbeat of DQN training. Each iteration adds one new transition to the buffer, draws a random batch of 64 transitions, and performs one gradient update. The buffer gradually fills with diverse experience, and the agent steadily improves.
+
+### Wrapping train with common.function()
+
+The `agent.train()` method is already wrapped in `@tf.function` internally, but for maximum performance, TF-Agents provides `common.function()` which adds additional graph-mode optimizations:
+
+```{python}
+#| label: code-common-function
+#| eval: true
+from tf_agents.utils import common
+
+# Wrap train for graph-mode execution
+agent.train = common.function(agent.train)
+```
+
+This ensures that the training step runs entirely in TensorFlow's graph mode after the first call, avoiding Python overhead on every iteration. The first call is slower (graph building), but subsequent calls run at near-C speed.
+
+::: {.callout-note}
+## How common.function() Works
+
+`common.function()` is a thin wrapper around `@tf.function` that adds TF-Agents-specific configurations. It sets `autograph=True` (enables Python control flow conversion), `experimental_relax_shapes=True` (reduces graph recompilation for varying shapes), and other optimizations. The result is a training step that runs as a compiled TensorFlow graph, not Python code.
+:::
+
+### Training with Metrics
+
+In practice, you want to track training progress. TF-Agents provides `tf_metrics` that integrate with the observer pattern:
+
+```{python}
+#| label: code-training-with-metrics
+#| eval: true
+from tf_agents.metrics import tf_metrics
+from tf_agents.eval import metric_utils
+
+# Training metrics
+train_metrics = [
+    tf_metrics.AverageReturnMetric(batch_size=train_env.batch_size),
+    tf_metrics.AverageEpisodeLengthMetric(batch_size=train_env.batch_size),
+]
+
+# Driver with observers
+driver = dynamic_step_driver.DynamicStepDriver(
+    train_env,
+    agent.collect_policy,
+    observers=[replay_buffer.add_batch] + train_metrics,
+    num_steps=collect_steps_per_iteration
+)
+
+# Training loop with periodic logging
+log_interval = 10
+
+for iteration in range(num_iterations):
+    driver.run()
+    experience, _ = next(iterator)
+    train_loss = agent.train(experience).loss
+
+    if iteration % log_interval == 0:
+        # Print training metrics
+        for metric in train_metrics:
+            print(f"{metric.name}: {float(metric.result().numpy()):.2f}")
+        print(f"Step {iteration} | Loss: {float(train_loss.numpy()):.4f}")
+```
+
+### Complete Training Loop with Evaluation
+
+A production-quality training loop interleaves training with periodic evaluation:
+
+```{python}
+#| label: code-full-training-loop
+#| eval: true
+num_iterations = 30
+collect_steps_per_iteration = 1
+log_interval = 10
+eval_interval = 15
+
+def compute_avg_return(environment, policy, num_episodes=5):
+    """Run episodes and return the average total reward."""
+    total_return = 0.0
+    for _ in range(num_episodes):
+        time_step = environment.reset()
+        episode_return = 0.0
+        while not time_step.is_last():
+            action_step = policy.action(time_step)
+            time_step = environment.step(action_step.action)
+            episode_return += float(time_step.reward.numpy().mean())
+        total_return += episode_return
+    return total_return / num_episodes
+
+# Wrap train for graph mode
+agent.train = common.function(agent.train)
+
+for iteration in range(num_iterations):
+    # Collect experience
+    driver.run()
+
+    # Sample and train
+    experience, _ = next(iterator)
+    train_loss = agent.train(experience).loss
+
+    # Log training metrics
+    if iteration % log_interval == 0:
+        print(f"Step {iteration} | Loss: {float(train_loss.numpy()):.4f}")
+
+    # Evaluate periodically
+    if iteration % eval_interval == 0:
+        avg_return = compute_avg_return(eval_env, agent.policy)
+        print(f"Step {iteration} | Avg Return: {float(avg_return):.1f}")
+```
+
+## 6.8 Evaluation with TF-Agents Metrics {#sec-evaluation}
+
+### AverageReturnMetric
+
+The most important evaluation metric in RL is **average return** --- the mean total reward across multiple episodes. TF-Agents provides `tf_metrics.AverageReturnMetric` for this:
+
+```{python}
+#| label: code-avg-return-metric
+#| eval: true
+from tf_agents.metrics import tf_metrics
+
+eval_metric = tf_metrics.AverageReturnMetric(batch_size=eval_env.batch_size)
+```
+
+The metric accumulates returns as episodes complete. Each time an episode ends (step_type == LAST), the metric adds the total episode reward to its running average.
+
+### eager_compute for Evaluation
+
+TF-Agents provides `metric_utils.eager_compute` to run evaluation cleanly:
+
+```{python}
+#| label: code-eager-compute
+#| eval: true
+from tf_agents.eval import metric_utils
+
+def evaluate(policy, environment, num_episodes=5):
+    """Evaluate a policy by running episodes and computing metrics."""
+    metrics = [
+        tf_metrics.AverageReturnMetric(batch_size=environment.batch_size),
+        tf_metrics.AverageEpisodeLengthMetric(batch_size=environment.batch_size),
+    ]
+
+    results = metric_utils.eager_compute(
+        metrics,
+        environment,
+        policy,
+        num_episodes=num_episodes
+    )
+    return results
+
+eval_results = evaluate(agent.policy, eval_env, num_episodes=3)
+for name, value in eval_results.items():
+    print(f"{name}: {float(value):.2f}")
+```
+
+### Policy vs Collect Policy
+
+A critical distinction in TF-Agents:
+
+- **`agent.policy`**: The **greedy** policy. Always selects the action with the highest Q-value. This is what you use for evaluation --- you want to measure what the agent has actually learned, not how well it explores.
+- **`agent.collect_policy`**: The **epsilon-greedy** policy. With probability `epsilon_greedy`, selects a random action. This is what you use for data collection during training.
+
+```{python}
+#| label: code-policy-comparison
+#| eval: true
+# Evaluation uses the greedy policy
+avg_return_train = compute_avg_return(eval_env, agent.policy)
+print(f"Greedy policy avg return: {float(avg_return_train):.1f}")
+
+# The collect policy would give a lower return due to random actions
+# (Don't use this for evaluation!)
+# avg_return_collect = compute_avg_return(eval_env, agent.collect_policy)
+```
+
+If you evaluate with `collect_policy`, your metrics will be artificially low because the agent is deliberately taking random actions. Always evaluate with `agent.policy`.
+
+### Manual Evaluation Function
+
+Here's a clean, reusable evaluation function that doesn't require drivers:
+
+```{python}
+#| label: code-eval-function
+#| eval: true
+def compute_avg_return(environment, policy, num_episodes=10):
+    """Run episodes and return the average total reward."""
+    total_return = 0.0
+    for _ in range(num_episodes):
+        time_step = environment.reset()
+        episode_return = 0.0
+
+        while not time_step.is_last():
+            action_step = policy.action(time_step)
+            time_step = environment.step(action_step.action)
+            episode_return += float(time_step.reward.numpy().mean())
+
+        total_return += episode_return
+
+    return total_return / num_episodes
+
+# Use it
+avg_return = compute_avg_return(eval_env, agent.policy, num_episodes=5)
+print(f"Average Return: {float(avg_return):.1f}")
+```
+
+This function runs `num_episodes` episodes using the greedy policy, sums the rewards, and returns the average. It's simple, readable, and gives you a clean signal of the agent's true performance.
+
+## 6.9 Complete End-to-End DQN Example {#sec-complete-example}
+
+Here's a fully working DQN training script using **only** TF-Agents components. Every piece --- environment, network, agent, replay buffer, driver, training, and evaluation --- uses the library's abstractions.
+
+```{python}
+#| label: code-complete-dqn
+#| eval: true
+"""
+Complete DQN training on CartPole using TF-Agents.
+
+This script demonstrates the full TF-Agents workflow:
+environment -> QNetwork -> DqnAgent -> ReplayBuffer -> Driver -> Training -> Evaluation
+"""
+
+import os
+os.environ['TF_CPP_MIN_LOG_LEVEL'] = '2'
+
+import tensorflow as tf
+from tf_agents.environments import suite_gym
+from tf_agents.environments import tf_py_environment
+from tf_agents.networks import q_network
+from tf_agents.agents.dqn import dqn_agent
+from tf_agents.replay_buffers import tf_uniform_replay_buffer
+from tf_agents.drivers import dynamic_step_driver
+from tf_agents.policies import random_tf_policy
+from tf_agents.utils import common
+from tf_agents.eval import metric_utils
+from tf_agents.metrics import tf_metrics
+
+# ============================================================
+# 1. Environment Setup
+# ============================================================
+
+# Create training environment
+train_py_env = suite_gym.load('CartPole-v1')
+train_env = tf_py_environment.TFPyEnvironment(train_py_env)
+
+# Create separate evaluation environment
+eval_py_env = suite_gym.load('CartPole-v1')
+eval_env = tf_py_environment.TFPyEnvironment(eval_py_env)
+
+# ============================================================
+# 2. Q-Network
+# ============================================================
+
+fc_layer_params = (64, 64)
+
+q_net = q_network.QNetwork(
+    train_env.observation_spec(),
+    train_env.action_spec(),
+    fc_layer_params=fc_layer_params
+)
+
+# ============================================================
+# 3. DQN Agent
+# ============================================================
+
+optimizer = tf.keras.optimizers.Adam(learning_rate=1e-3)
+train_step_counter = tf.Variable(0)
+
+agent = dqn_agent.DqnAgent(
+    train_env.time_step_spec(),
+    train_env.action_spec(),
+    q_network=q_net,
+    optimizer=optimizer,
+    td_errors_loss_fn=common.element_wise_squared_loss,
+    gamma=0.99,
+    train_step_counter=train_step_counter,
+    epsilon_greedy=0.1,
+    target_update_tau=0.05,
+    target_update_period=200,
+)
+
+agent.initialize()
+
+# ============================================================
+# 4. Replay Buffer
+# ============================================================
+
+replay_buffer = tf_uniform_replay_buffer.TFUniformReplayBuffer(
+    data_spec=agent.collect_data_spec,
+    batch_size=train_env.batch_size,
+    max_length = 5000
+)
+
+# ============================================================
+# 5. Data Collection Setup
+# ============================================================
+
+# Training metrics
+train_metrics = [
+    tf_metrics.AverageReturnMetric(batch_size=train_env.batch_size),
+    tf_metrics.AverageEpisodeLengthMetric(batch_size=train_env.batch_size),
+]
+
+# Training driver
+train_driver = dynamic_step_driver.DynamicStepDriver(
+    train_env,
+    agent.collect_policy,
+    observers=[replay_buffer.add_batch] + train_metrics,
+    num_steps=1
+)
+
+# Seed buffer with random experience
+random_policy = random_tf_policy.RandomTFPolicy(
+    train_env.time_step_spec(),
+    train_env.action_spec()
+)
+
+initial_collect_driver = dynamic_step_driver.DynamicStepDriver(
+    train_env,
+    random_policy,
+    observers=[replay_buffer.add_batch],
+    num_steps = 32
+)
+
+initial_collect_driver.run()
+
+# ============================================================
+# 6. Training Pipeline
+# ============================================================
+
+# Create dataset from replay buffer
+dataset = replay_buffer.as_dataset(
+    sample_batch_size=64,
+    num_steps=2,
+    num_parallel_calls=3
+).prefetch(3)
+
+iterator = iter(dataset)
+
+# Wrap train for graph mode
+agent.train = common.function(agent.train)
+
+# ============================================================
+# 7. Evaluation Function
+# ============================================================
+
+def compute_avg_return(environment, policy, num_episodes=5):
+    """Evaluate policy by running episodes."""
+    total_return = 0.0
+    for _ in range(num_episodes):
+        time_step = environment.reset()
+        episode_return = 0.0
+
+        while not time_step.is_last():
+            action_step = policy.action(time_step)
+            time_step = environment.step(action_step.action)
+            episode_return += float(time_step.reward.numpy().mean())
+
+        total_return += episode_return
+
+    return total_return / num_episodes
+
+# ============================================================
+# 8. Training Loop
+# ============================================================
+
+num_iterations = 30
+log_interval = 10
+eval_interval = 15
+
+print("Starting DQN training on CartPole-v1...")
+print(f"Initial evaluation: {float(compute_avg_return(eval_env, agent.policy)):.1f}")
+
+for iteration in range(num_iterations):
+    # Collect one step
+    train_driver.run()
+
+    # Sample and train
+    experience, _ = next(iterator)
+    train_loss = agent.train(experience).loss
+
+    # Log progress
+    if iteration % log_interval == 0:
+        avg_return = compute_avg_return(eval_env, agent.policy)
+        print(f"Step {iteration:5d} | "
+              f"Loss: {float(train_loss.numpy()):.4f} | "
+              f"Avg Return: {float(avg_return):.1f}")
+
+print(f"\nFinal evaluation: {float(compute_avg_return(eval_env, agent.policy)):.1f}")
+print("Training complete!")
+```
+
+This script is approximately 120 lines and covers the entire DQN pipeline. Notice how much boilerplate TF-Agents eliminates: no manual replay buffer implementation, no manual target network management, no manual TD error computation, no manual gradient calculation. You configure the components, wire them together through specs and observers, and let the library handle the heavy lifting.
+
+## 6.10 Advanced DQN Features {#sec-advanced-dqn}
+
+### Double DQN (DDQN)
+
+Double DQN addresses the **overestimation bias** inherent in standard DQN. The problem: when computing the TD target, DQN uses `max_a' Q_target(s', a')`, which systematically overestimates Q-values because the max operator picks the noisiest (highest) estimate, not necessarily the best action.
+
+DDQN decouples action selection from value evaluation:
+- **Action selection**: Use the *training* network to pick the best action: `argmax_a' Q_train(s', a')`.
+- **Value evaluation**: Use the *target* network to evaluate that action: `Q_target(s', argmax_a' Q_train(s', a'))`.
+
+In TF-Agents 0.19, Double DQN is a separate agent class (`DdqnAgent`), not a `use_double_dqn=` flag on `DqnAgent`:
+
+```{python}
+#| label: code-double-dqn
+#| eval: true
+# Fresh Q-network + step counter for the DDQN agent demo
+ddqn_q_net = q_network.QNetwork(
+    train_env.observation_spec(),
+    train_env.action_spec(),
+    fc_layer_params=(64, 64)
+)
+ddqn_step = tf.Variable(0)
+
+agent = dqn_agent.DdqnAgent(
+    train_env.time_step_spec(),
+    train_env.action_spec(),
+    q_network=ddqn_q_net,
+    optimizer=optimizer,
+    td_errors_loss_fn=common.element_wise_squared_loss,
+    gamma=0.99,
+    train_step_counter=ddqn_step,
+)
+agent.initialize()
+```
+
+`DdqnAgent` uses the training network to select actions and the target network to evaluate them, reducing overestimation and often improving final performance.
+
+::: {.callout-note}
+## Why Double DQN Works: The Auction Analogy
+
+Imagine you're buying a house. Standard DQN is like looking at the asking prices of all houses and assuming the most expensive one is the best --- but the highest price might just be the most overpriced, not the best value. Double DQN is like having two independent appraisers: one picks which house looks best, and the other tells you what it's actually worth. By separating selection from valuation, you avoid overpaying for noise.
+:::
+
+### n-Step Updates
+
+Standard DQN uses one-step TD targets: `r + gamma * max Q(s', a')`. This looks only one step into the future. n-step DQN looks further ahead:
+
+$$G_t^{(n)} = r_t + \gamma r_{t+1} + \gamma^2 r_{t+2} + ... + \gamma^{n-1} r_{t+n-1} + \gamma^n \max_{a'} Q(s_{t+n}, a')$$
+
+With n=1, you get standard TD learning. With n=infinity, you get Monte Carlo (full episode returns). Intermediate values of n strike a balance: they incorporate more real reward signal (less bootstrapping) while still being computable without waiting for episode end.
+
+In TF-Agents, set `n_step_update`:
+
+```{python}
+#| label: code-nstep-dqn
+#| eval: true
+nstep_q_net = q_network.QNetwork(
+    train_env.observation_spec(),
+    train_env.action_spec(),
+    fc_layer_params=(64, 64)
+)
+nstep_counter = tf.Variable(0)
+agent = dqn_agent.DqnAgent(
+    train_env.time_step_spec(),
+    train_env.action_spec(),
+    q_network=nstep_q_net,
+    optimizer=tf.keras.optimizers.Adam(learning_rate=1e-3),
+    td_errors_loss_fn=common.element_wise_squared_loss,
+    gamma=0.99,
+    train_step_counter=nstep_counter,
+    n_step_update=3,  # Look 3 steps ahead
+)
+agent.initialize()
+```
+
+When you use `n_step_update > 1`, you also need to adjust the `num_steps` parameter in `as_dataset()` to match:
+
+```{python}
+#| label: code-nstep-dataset
+#| eval: true
+# Demo: build an n-step dataset view (buffer already seeded earlier)
+dataset = replay_buffer.as_dataset(
+    sample_batch_size=64,
+    num_steps=4,  # n_step_update + 1
+    num_parallel_calls=3
+).prefetch(3)
+```
+
+The `num_steps` must be at least `n_step_update + 1` because you need n future rewards plus the bootstrap state.
+
+### Prioritized Experience Replay
+
+Standard experience replay samples transitions uniformly at random. But not all transitions are equally valuable for learning. A transition where the agent's prediction was way off (large TD error) contains more learning signal than a transition where the prediction was already accurate.
+
+**Prioritized Experience Replay (PER)** samples transitions with probability proportional to their TD error magnitude. Transitions the agent gets wrong are sampled more frequently, focusing learning where it's needed most.
+
+`TFUniformReplayBuffer` in this TF-Agents version does **not** accept a `priority=` argument. Uniform replay remains the built-in option; prioritized sampling is typically done with Reverb (see later chapters). Conceptually:
+
+```{python}
+#| label: code-per-setup
+#| eval: false
+# Conceptual only — TFUniformReplayBuffer has no priority= kwarg in TF-Agents 0.19.
+# from tf_agents.replay_buffers import tf_uniform_replay_buffer
+# replay_buffer = tf_uniform_replay_buffer.TFUniformReplayBuffer(
+#     data_spec=agent.collect_data_spec,
+#     batch_size=train_env.batch_size,
+#     max_length=5000,
+# )
+# For true prioritized replay, use Reverb with Prioritized sampling.
+```
+
+With a priority-capable buffer, the agent would feed TD errors back so high-error transitions are sampled more often.
+
+::: {.callout-tip}
+## Pro Tip: PER Hyperparameters
+
+Prioritized replay introduces two new hyperparameters:
+- **Alpha** (0 to 1): How much prioritization to use. Alpha=0 means uniform sampling (no prioritization). Alpha=1 means full prioritization by TD error.
+- **Beta** (0 to 1): Importance sampling correction. Beta=0 means no correction. Beta=1 means full correction. Beta is typically annealed from a low value to 1.0 over training.
+
+Start with alpha=0.6 and beta=0.4, then tune based on your environment.
+:::
+
+### Checkpointing with common.Checkpointer
+
+Training DQN can take hours or days. If your process crashes, you don't want to start from scratch. TF-Agents provides `common.Checkpointer` to save and restore the agent's state:
+
+```{python}
+#| label: code-checkpointer
+#| eval: true
+from tf_agents.utils import common
+import tempfile
+
+checkpoint_dir = tempfile.mkdtemp()
+
+checkpointer = common.Checkpointer(
+    ckpt_dir=checkpoint_dir,
+    agent=agent,
+    replay_buffer=replay_buffer,
+    global_step=agent.train_step_counter
+)
+
+# Save checkpoint
+checkpointer.save(global_step=agent.train_step_counter.numpy())
+
+# Restore (or initialize) checkpoint
+checkpointer.initialize_or_restore()
+```
+
+The `Checkpointer` saves:
+- The agent's Q-network weights
+- The target network weights
+- The optimizer state (for resuming training)
+- The replay buffer contents
+- The global step counter
+
+This means you can stop training, save everything, and resume exactly where you left off.
+
+### Policy Export with PolicySaver
+
+Once your agent is trained, you need to export the policy for deployment. TF-Agents provides `PolicySaver` to serialize policies in a format that can be loaded without the full TF-Agents training infrastructure:
+
+```{python}
+#| label: code-policy-saver
+#| eval: true
+from tf_agents.policies import policy_saver
+import tensorflow as tf
+
+policy_dir = tempfile.mkdtemp()
+loaded_policy = agent.policy  # fallback if export fails
+try:
+    saver = policy_saver.PolicySaver(agent.policy)
+    saver.save(policy_dir)
+    # policy_saver has no load(); use tf.saved_model.load
+    loaded_policy = tf.saved_model.load(policy_dir)
+    print(f"Policy exported to {policy_dir}")
+except Exception as e:
+    print(f"PolicySaver skipped ({type(e).__name__}: {e})")
+```
+
+The exported policy is a SavedModel that can be loaded in production environments. You don't need the Q-network, the optimizer, the replay buffer, or the agent --- just the policy. This is how you deploy a trained RL agent to serve real-time decisions.
+
+```{python}
+#| label: code-policy-inference
+#| eval: true
+# Use the loaded policy for inference
+import numpy as np
+from tf_agents.trajectories import time_step as ts
+
+observation = np.array([[0.0, 0.0, 0.1, 0.0]], dtype=np.float32)
+time_step = ts.restart(observation, batch_size=1)
+action_step = loaded_policy.action(time_step)
+action = action_step.action if hasattr(action_step, 'action') else action_step
+print(f"Action: {np.asarray(action)}")
+```
+
+## Summary {#sec-summary}
+
+::: {.callout-note}
+## Chapter 6 Key Takeaways
+
+1. **TF-Agents' spec system** is the backbone of the library. Environments expose specs, networks read specs to configure themselves, agents read specs to know action counts, and replay buffers read specs to store data. Configure the environment, and everything else auto-configures.
+2. **`QNetwork`** abstracts away Keras boilerplate. You specify `fc_layer_params` as a tuple of layer sizes, and the network builds a feedforward architecture with ReLU hidden layers and a linear output for Q-values.
+3. **`DqnAgent`** bundles the Q-network, target network, optimizer, epsilon-greedy policy, TD error computation, and soft target updates into a single object. Call `initialize()` to build the target network and initialize weights.
+4. **`TFUniformReplayBuffer`** stores transitions as TensorFlow tensors. The `data_spec=agent.collect_data_spec` pattern ensures the buffer's data shape matches what the agent produces. The `as_dataset()` method creates an efficient sampling pipeline.
+5. **Drivers** (`DynamicStepDriver`, `PyDriver`) automate data collection. They step through environments, execute policies, create trajectories, and push them to observers. The observer pattern connects collection to replay buffers and metrics.
+6. **The training loop** follows collect-sample-train: the driver collects experience, the replay buffer's dataset provides random batches, and `agent.train()` performs one gradient step. Wrap with `common.function()` for graph-mode speed.
+7. **Advanced features** like Double DQN (`DdqnAgent`), n-step updates (`n_step_update`), checkpointing (`common.Checkpointer.initialize_or_restore()`), and policy export (`PolicySaver`) are available through dedicated classes or parameters. Prioritized replay needs a priority-capable buffer such as Reverb.
+:::
+
+The original DQN paper (Mnih et al., 2015) used this exact recipe --- experience replay, target networks, and Huber loss --- to learn to play 49 Atari games from raw pixel inputs, often surpassing human performance. TF-Agents packages this recipe into a clean, configurable interface where you can swap components, tune hyperparameters, and scale to complex environments without rewriting the core algorithm.
+
+In the next chapter, we'll move from value-based methods to policy-based methods, where instead of learning *how good* each action is, the agent learns *which action to take* directly. This shift opens the door to continuous action spaces and stochastic policies --- capabilities that Q-learning alone cannot provide.

@@ -1,0 +1,57 @@
+project:
+  type: book
+  output-dir: _book
+
+book:
+  title: "Hands-On Reinforcement Learning with TF-Agents"
+  author: "Puneet"
+  date: today
+  description: "A practical, code-first guide to reinforcement learning using Google's TF-Agents library."
+  site-url: "https://pmaxit.github.io/hands-on-rl-tf-agents/"
+  repo-url: "https://github.com/pmaxit/hands-on-rl-tf-agents"
+  repo-actions: [source, issue]
+  chapters:
+    - index.qmd
+    - part: "Foundations"
+      chapters:
+        - chapter_01_tensorflow_basics.qmd
+        - chapter_01_tf_agents_introduction.qmd
+    - part: "Bandits"
+      chapters:
+        - chapter_02_multi_armed_bandit.qmd
+        - chapter_03_thompson_sampling.qmd
+        - chapter_04_contextual_bandit.qmd
+    - part: "Core RL Algorithms"
+      chapters:
+        - chapter_05_markov_decision_process.qmd
+        - chapter_06_dqn.qmd
+        - chapter_07_policy_gradient.qmd
+        - chapter_08_actor_critic.qmd
+    - part: "Advanced Algorithms"
+      chapters:
+        - chapter_09_ppo.qmd
+        - chapter_10_sac.qmd
+    - part: "Production"
+      chapters:
+        - chapter_11_custom_environments.qmd
+        - chapter_12_distributed_training.qmd
+
+execute:
+  enabled: true
+  error: true
+  freeze: false
+  cache: false
+
+format:
+  html:
+    theme: cosmo
+    code-fold: true
+    code-tools: true
+    toc: true
+    number-sections: true
+    number-depth: 2
+  pdf:
+    documentclass: report
+    toc: true
+    number-sections: true
+    keep-tex: true

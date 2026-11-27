@@ -1,0 +1,1571 @@
+---
+title: "Chapter 8: Actor-Critic (A2C) with TF-Agents"
+author: "Hands-On Reinforcement Learning with TF-Agents"
+format: 
+  html:
+    toc: true
+    toc-depth: 3
+    number-sections: true
+  pdf:
+    documentclass: report
+    number-sections: true
+---
+
+# Actor-Critic Methods (A2C) with TF-Agents
+
+> *"Alone we can do so little; together we can do so much."* — Helen Keller
+
+In the previous chapter, we explored policy gradient methods like REINFORCE. You learned that instead of estimating values for every state-action pair, we can directly optimize a policy — a mapping from states to action probabilities. But REINFORCE has a fundamental weakness: it waits until the end of an entire episode before updating anything. Imagine learning to play chess, but only finding out whether your very first move was good after the game is completely over. That's what REINFORCE does.
+
+In this chapter, we'll introduce **Actor-Critic** methods, which combine the best ideas from value-based methods (like DQN) and policy gradient methods (like REINFORCE). The result is an algorithm that learns faster, more stably, and with less variance than either approach alone.
+
+But this time, we won't build everything from scratch. Instead, we'll use **TF-Agents** — Google's production-grade reinforcement learning library — to construct a complete A2C pipeline. You'll see how TF-Agents' modular components fit together like building blocks, each one handling a specific piece of the reinforcement learning puzzle.
+
+::: {.callout-note}
+## What You'll Learn
+
+By the end of this chapter, you will understand:
+
+- The Actor-Critic architecture: one network with two heads, like a player and a coach working together
+- How `ActorDistributionNetwork` and `ValueNetwork` implement the actor and critic in TF-Agents
+- How `reinforce_agent.ReinforceAgent` with a `value_network` implements A2C
+- The collect-then-train pattern using TF-Agents `Driver` and `ReplayBuffer` components
+- How `DynamicEpisodeDriver` automates the data collection loop
+- The crucial distinction between on-policy and off-policy learning in TF-Agents
+- How to build a complete, production-ready A2C training pipeline using only TF-Agents components
+:::
+
+---
+
+## The Actor-Critic Philosophy: A Player and a Coach {#sec-actor-critic-philosophy}
+
+Think about how a professional athlete trains. The **player** (the actor) is the one actually performing on the field — deciding which move to make, which shot to take. The **coach** (the critic) watches from the sidelines, evaluating each decision and providing feedback: *"That was a good play"* or *"You should have passed instead."*
+
+In reinforcement learning, this partnership works the same way:
+
+- **The Actor** learns the *policy* — it decides which action to take in each state. Its job is to output a probability distribution over actions, like a softmax over "move left" and "move right."
+- **The Critic** learns the *value function* — it estimates how good the current state is. Its job is to output a single number: the expected future reward from this state onward.
+
+The key insight is that these two components are trained **together**, each helping the other improve. The critic provides a low-variance learning signal to the actor, and the actor's improving policy generates better experiences for the critic to learn from.
+
+::: {.callout-note}
+## Key Insight: Why Actor-Critic Works
+
+Actor-Critic combines the strengths of two approaches:
+
+| Approach | Strength | Weakness |
+|----------|----------|----------|
+| Value-based (DQN) | Low variance, stable | Indirect policy learning |
+| Policy gradient (REINFORCE) | Direct policy optimization | High variance, slow |
+| **Actor-Critic** | **Direct optimization + low variance** | **Best of both worlds** |
+:::
+
+### The Problem with REINFORCE: Waiting for the Final Score
+
+Recall how REINFORCE works: it collects an entire episode of experience, computes the total return from each timestep, and then updates the policy. The update rule looks like this:
+
+$$\nabla J(\theta) = \mathbb{E}[\nabla \log \pi(a|s) \cdot G_t]$$
+
+Where $G_t$ is the total discounted return from timestep $t$ to the end of the episode. The problem? **$G_t$ has extremely high variance.** Two episodes that start identically can end very differently due to random chance, and REINFORCE treats all of that variation as meaningful signal.
+
+It's like judging a basketball player's first shot based on whether the team won or lost the game. The outcome depends on dozens of factors beyond that single shot.
+
+::: {.callout-note}
+## Key Insight: Variance in Policy Gradients
+
+High variance means the learning signal is noisy. Imagine trying to find the bottom of a valley while the ground keeps shaking beneath your feet. Each gradient update points in a slightly different direction, and progress is slow and erratic.
+
+Actor-Critic reduces this variance by using the **critic's estimate** as a baseline, giving the actor a much cleaner signal to follow.
+:::
+
+### Enter the Advantage Function: Immediate Feedback
+
+The Actor-Critic method introduces a brilliant idea: instead of waiting for the full episode return, use the **advantage function** to provide immediate feedback at every step.
+
+The advantage of taking action $a$ in state $s$ is defined as:
+
+$$A(s, a) = Q(s, a) - V(s)$$
+
+This asks: *"How much better is this specific action compared to the average action in this state?"* If $A(s, a)$ is positive, the action is better than average — the actor should do it more often. If it's negative, the action is worse than average — the actor should do it less often.
+
+But we don't have $Q(s, a)$ directly. Here's the clever trick: we can **approximate** the advantage using the **TD error** (temporal difference error):
+
+$$A(s, a) \approx \delta = r + \gamma \cdot V(s') - V(s)$$
+
+Let's break this down piece by piece:
+
+- **$r$** is the immediate reward we just received
+- **$\gamma \cdot V(s')$** is our estimate of the future value from the next state
+- **$V(s)$** is our estimate of the value of the current state
+
+So the TD error asks: *"Was the outcome better or worse than what we expected?"* If we received more reward than our critic predicted, the advantage is positive — the actor should increase the probability of this action. If we received less, the advantage is negative — the actor should decrease the probability.
+
+::: {.callout-note}
+## Key Insight: The TD Error as a Teaching Signal
+
+The TD error $\delta = r + \gamma V(s') - V(s)$ is the heart of Actor-Critic. Think of it as a **surprise signal**:
+
+- $\delta > 0$: "Better than expected!" → reinforce this action
+- $\delta = 0$: "Exactly as expected" → no change needed
+- $\delta < 0$: "Worse than expected" → reduce this action's probability
+
+This is **immediate feedback** — no waiting for the episode to end.
+:::
+
+### The Coach Analogy, Extended
+
+Think of it this way. You're learning to play tennis:
+
+- **REINFORCE** is like playing a full match and only afterward being told whether you won or lost. You have to figure out which specific shots were good and which were bad.
+- **Actor-Critic** is like having a coach standing next to you after every shot, saying: *"That forehand was better than I expected — do more of that!"* or *"That backhand was worse than I expected — adjust your grip."*
+
+The coach (critic) has an expectation of how good each situation is. When reality exceeds the expectation, the feedback is positive. When reality falls short, the feedback is negative. This is **immediate, low-variance feedback** — exactly what the actor needs to learn efficiently.
+
+---
+
+## TF-Agents Actor-Critic Networks {#sec-tf-agents-networks}
+
+Now that we understand the philosophy, let's see how TF-Agents implements the two key components: the actor network and the critic (value) network. TF-Agents provides specialized network classes that handle the distribution outputs, spec processing, and internal wiring automatically.
+
+### ActorDistributionNetwork: The Policy Head
+
+TF-Agents provides `ActorDistributionNetwork` as its primary network for policy learning. Unlike a raw neural network that outputs logits, `ActorDistributionNetwork` wraps its output in a **TensorFlow Probability distribution** — making it immediately usable for sampling actions and computing log probabilities.
+
+```{python}
+#| label: code-actor-distribution-network
+#| eval: true
+# TF-Agents / NumPy 2.x compatibility helpers
+import os
+os.environ.setdefault('TF_CPP_MIN_LOG_LEVEL', '2')
+os.environ.setdefault('TF_USE_LEGACY_KERAS', '1')
+import numpy as np
+_orig_unique = np.unique
+def _unique_compat(ar, *args, **kwargs):
+    out = _orig_unique(ar, *args, **kwargs)
+    if isinstance(out, np.ndarray) and out.ndim >= 1 and out.size >= 1:
+        class _Compat(np.ndarray):
+            def __int__(self):
+                return int(np.asarray(self).reshape(-1)[0])
+        return np.asarray(out).view(_Compat)
+    return out
+np.unique = _unique_compat
+
+import tensorflow as tf
+from tf_agents.networks import actor_distribution_network
+from tf_agents.environments import suite_gym
+from tf_agents.environments import tf_py_environment
+
+# Create the environment first (we need specs)
+train_py_env = suite_gym.load('CartPole-v1')
+train_env = tf_py_environment.TFPyEnvironment(train_py_env)
+
+# Build the actor network
+actor_net = actor_distribution_network.ActorDistributionNetwork(
+    train_env.observation_spec(),
+    train_env.action_spec(),
+    fc_layer_params=(64, 64),
+    activation_fn=tf.keras.activations.relu
+)
+
+print(f"Actor network layers: {actor_net.layers}")
+```
+
+::: {.callout-note}
+## How It Works: ActorDistributionNetwork Internals
+
+When you create an `ActorDistributionNetwork`, TF-Agents does several things behind the scenes:
+
+1. **Reads the specs**: It examines `observation_spec()` to determine the input shape and `action_spec()` to determine the output distribution type. For discrete actions (like CartPole's 2 actions), it creates a `Categorical` distribution. For continuous actions, it creates a `Normal` distribution.
+
+2. **Builds the feature extractor**: The `fc_layer_params=(64, 64)` argument creates two fully connected layers with 64 neurons each, using ReLU activation. These are the shared feature extraction layers.
+
+3. **Creates the distribution output layer**: After the feature extractor, TF-Agents adds a final layer that produces the parameters of the output distribution. For discrete actions, this is a dense layer with `num_actions` outputs wrapped in a `Categorical` distribution.
+
+4. **Handles preprocessing**: If the observation spec includes image inputs, TF-Agents can automatically add convolutional layers. For vector observations (like CartPole's 4 floats), it uses dense layers directly.
+
+The network's `call()` method returns a `tfp.distributions.Distribution` object — not raw logits. This means you can immediately call `.sample()` to get actions or `.log_prob(action)` to get log probabilities.
+:::
+
+Let's test the network with a real observation:
+
+```{python}
+#| label: code-test-actor-network
+#| eval: true
+import tensorflow as tf
+
+# Get a real observation
+time_step = train_env.reset()
+observation = time_step.observation
+
+# Pass it through the network (step_type + network_state required by Network.call)
+distribution, _ = actor_net(
+    observation, step_type=time_step.step_type, network_state=())
+
+print(f"Observation shape: {observation.shape}")
+print(f"Distribution type: {type(distribution).__name__}")
+# Categorical nets are often logits-parameterized; probs_parameter() may be None
+probs = distribution.probs_parameter()
+if probs is None:
+    probs = tf.nn.softmax(distribution.logits_parameter())
+print(f"Action probabilities: {probs.numpy()}")
+print(f"Sampled action: {distribution.sample().numpy()}")
+```
+
+::: {.callout-tip}
+## Pro Tip: The `step_type` Argument
+
+Notice that `actor_net()` takes two arguments: `observation` and `step_type`. The `step_type` tells the network whether this is the first step of an episode (`FIRST`), a middle step (`MID`), or the last step (`LAST`). This matters for recurrent networks (RNNs) that need to reset their hidden state at episode boundaries. For feedforward networks like ours, the `step_type` is passed through but doesn't change the computation — it's part of TF-Agents' unified interface.
+:::
+
+### ValueNetwork: The Critic Head
+
+The critic needs a simpler output: a single scalar value representing $V(s)$ — the expected future reward from the current state. TF-Agents provides `ValueNetwork` for this purpose.
+
+```{python}
+#| label: code-value-network
+#| eval: true
+from tf_agents.networks import value_network
+
+# Build the value network
+value_net = value_network.ValueNetwork(
+    train_env.observation_spec(),
+    fc_layer_params=(64, 64),
+    activation_fn=tf.keras.activations.relu
+)
+
+# Evaluate a state (ValueNetwork returns (value, network_state))
+time_step = train_env.reset()
+observation = time_step.observation
+value, _ = value_net(
+    observation, step_type=time_step.step_type, network_state=())
+print(f"State value: {value.numpy()}")
+```
+
+::: {.callout-note}
+## How It Works: ValueNetwork Internals
+
+`ValueNetwork` is structurally similar to the feature extraction portion of `ActorDistributionNetwork`, but with a single scalar output:
+
+1. **Feature extraction**: Same dense layers as the actor, processing the observation into a rich internal representation.
+2. **Value head**: A final dense layer with 1 output neuron, producing the scalar value estimate $V(s)$.
+
+The key difference from `ActorDistributionNetwork` is that `ValueNetwork` outputs a **raw tensor**, not a distribution. There's no sampling, no probabilities — just a single number representing the state's expected future reward.
+:::
+
+### The Shared Feature Extraction Pattern
+
+In our from-scratch implementation (Chapter 7), we built a single network with shared layers and two output heads. TF-Agents takes a different approach: it provides **separate** `ActorDistributionNetwork` and `ValueNetwork` instances. But we can still achieve feature sharing.
+
+There are two common patterns in TF-Agents:
+
+**Pattern 1: Separate Networks (Default)**
+
+```{python}
+#| label: code-separate-networks
+#| eval: true
+# Each network has its own feature extractor
+actor_net = actor_distribution_network.ActorDistributionNetwork(
+    train_env.observation_spec(),
+    train_env.action_spec(),
+    fc_layer_params=(64, 64)
+)
+
+value_net = value_network.ValueNetwork(
+    train_env.observation_spec(),
+    fc_layer_params=(64, 64)
+)
+```
+
+This is the simplest approach and is used by TF-Agents' `PPOAgent`. Each network learns its own features independently, which can sometimes lead to better performance because there's no interference between the actor and critic gradients.
+
+**Pattern 2: Shared Features with Custom Network**
+
+```{python}
+#| label: code-shared-networks
+#| eval: true
+class SharedActorCriticNetwork(tf.keras.Model):
+    """Custom network with shared features and two output heads."""
+
+    def __init__(self, observation_spec, action_spec, hidden_dim=64):
+        super().__init__()
+        state_dim = observation_spec.shape[0]
+        action_dim = action_spec.num_values
+
+        # Shared feature extractor
+        self.shared = tf.keras.Sequential([
+            tf.keras.layers.Dense(hidden_dim, activation='relu',
+                                  input_shape=(state_dim,)),
+            tf.keras.layers.Dense(hidden_dim, activation='relu'),
+        ])
+
+        # Actor head - outputs distribution
+        self.actor_logits = tf.keras.layers.Dense(action_dim)
+
+        # Critic head - outputs scalar value
+        self.critic = tf.keras.layers.Dense(1)
+
+    def call(self, observation, step_type=None):
+        features = self.shared(observation)
+        logits = self.actor_logits(features)
+        value = tf.squeeze(self.critic(features), axis=-1)
+
+        # Create the distribution for the actor
+        import tensorflow_probability as tfp
+        distribution = tfp.distributions.Categorical(logits=logits)
+        return distribution, value
+```
+
+::: {.callout-note}
+## Key Insight: Shared vs. Separate Networks
+
+| Aspect | Shared Features | Separate Networks |
+|--------|----------------|-------------------|
+| Parameters | Fewer (shared layers) | More (duplicate layers) |
+| Gradient interference | Possible | None |
+| Sample efficiency | Higher (shared signal) | Lower |
+| Stability | Can be tricky | Generally more stable |
+| TF-Agents default | Custom | `PPOAgent` |
+
+For most practical purposes, **separate networks** are the safer choice. The extra parameters are rarely a bottleneck, and the stability benefit is significant. TF-Agents' own `PPOAgent` uses separate networks by default.
+:::
+
+---
+
+## TF-Agents ReinforceAgent as A2C {#sec-reinforce-agent-a2c}
+
+Here's where TF-Agents gets interesting. The library provides a `ReinforceAgent` class that, despite its name, implements **A2C-style** policy gradient training when you provide a `value_network`. Let's understand exactly how this works.
+
+### The ReinforceAgent Constructor
+
+```{python}
+#| label: code-reinforce-agent-constructor
+#| eval: true
+from tf_agents.agents.reinforce import reinforce_agent
+
+# Create the optimizer
+optimizer = tf.keras.optimizers.Adam(learning_rate=1e-3)
+
+# Create a train step counter (for logging and checkpointing)
+train_step_counter = tf.Variable(0, dtype=tf.int64)
+
+# Create the REINFORCE agent with value baseline (A2C)
+tf_agent = reinforce_agent.ReinforceAgent(
+    train_env.time_step_spec(),      # Specification of time steps
+    train_env.action_spec(),         # Specification of actions
+    actor_network=actor_net,         # The policy network
+    value_network=value_net,         # The critic network (makes it A2C!)
+    optimizer=optimizer,             # Optimization algorithm
+    gamma=0.99,                      # Discount factor
+    normalize_returns=True,          # Normalize returns for stability
+    train_step_counter=train_step_counter,
+    debug_summaries=False,           # Set True for TensorBoard logging
+    summarize_grads_and_vars=False,  # Set True for gradient monitoring
+    name='ReinforceAgent'
+)
+
+# Initialize the agent (creates internal variables)
+tf_agent.initialize()
+```
+
+::: {.callout-note}
+## How It Works: ReinforceAgent Parameters
+
+Let's examine each parameter in detail:
+
+| Parameter | Type | Role |
+|-----------|------|------|
+| `time_step_spec` | `TimeStep` spec | Describes the structure of observations (shape, dtype, bounds) |
+| `action_spec` | `BoundedArraySpec` | Describes valid actions (type, range, number of actions) |
+| `actor_network` | `Network` | The policy network — maps observations to action distributions |
+| `value_network` | `Network` | **The critic** — when provided, enables advantage computation (A2C mode) |
+| `optimizer` | `tf.keras.Optimizer` | The optimization algorithm (Adam, RMSProp, etc.) |
+| `gamma` | `float` | Discount factor for future rewards (0.0 to 1.0) |
+| `normalize_returns` | `bool` | Whether to normalize returns to zero mean, unit variance |
+| `train_step_counter` | `tf.Variable` | Tracks the number of training steps (for logging/checkpointing) |
+| `debug_summaries` | `bool` | When True, logs detailed summaries to TensorBoard |
+| `summarize_grads_and_vars` | `bool` | When True, logs gradient norms and variable statistics |
+| `name` | `str` | Name prefix for this agent's variables and summaries |
+
+The critical parameter is **`value_network`**. Without it, `ReinforceAgent` behaves like plain REINFORCE (using full episode returns). With it, the agent computes **advantages** at each timestep — making it functionally equivalent to A2C.
+:::
+
+### How ReinforceAgent Computes Advantages Internally
+
+When you call `tf_agent.train(experience)`, here's what happens inside:
+
+```
+Experience (Trajectory)
+         │
+         ▼
+┌─────────────────────────────────────────┐
+│  1. Run value_network on all states     │
+│     → V(s_0), V(s_1), ..., V(s_T)       │
+│                                         │
+│  2. Compute returns by working          │
+│     backwards through the episode:       │
+│     G_t = r_t + γ·G_{t+1}               │
+│                                         │
+│  3. Compute advantages:                  │
+│     A(s_t, a_t) = G_t - V(s_t)          │
+│                                         │
+│  4. If normalize_returns=True:           │
+│     A = (A - mean(A)) / (std(A) + ε)    │
+│                                         │
+│  5. Compute actor loss:                  │
+│     L_actor = -mean(log π(a|s) · A)     │
+│                                         │
+│  6. Compute value loss:                  │
+│     L_value = mean((G - V(s))²)         │
+│                                         │
+│  7. Total loss = L_actor + L_value      │
+│                                         │
+│  8. Apply gradients via optimizer        │
+└─────────────────────────────────────────┘
+```
+
+::: {.callout-note}
+## Key Insight: The Advantage Computation
+
+The advantage $A(s_t, a_t) = G_t - V(s_t)$ is the core of A2C. Here's what it means intuitively:
+
+- $G_t$ is the **actual** return the agent received from timestep $t$ onward.
+- $V(s_t)$ is the critic's **prediction** of what the return would be from state $s_t$.
+- The difference tells us: *"Did we do better or worse than the critic expected?"*
+
+If $A > 0$, the action was better than average — the actor should increase its probability. If $A < 0$, the action was worse than average — the actor should decrease its probability.
+
+This is exactly the "coach feedback" analogy: the critic sets an expectation, and the advantage tells us whether reality exceeded or fell short of that expectation.
+:::
+
+### The n-Step Return Pattern
+
+By default, `ReinforceAgent` uses **full episode returns** — it waits until the episode ends, then computes the return from each timestep by summing all future rewards. This is equivalent to $n = \infty$ in the n-step return spectrum.
+
+However, you can configure the agent to use **n-step returns** by wrapping the environment with an n-step observer. Here's how:
+
+```{python}
+#| label: code-nstep-returns
+#| eval: true
+from tf_agents.drivers import dynamic_episode_driver
+from tf_agents.trajectories import time_step as ts
+
+# The ReinforceAgent itself doesn't have an n_step parameter,
+# but you can control the collection granularity via the driver.
+# The driver collects full episodes, and the agent computes
+# returns from the episode boundaries.
+
+# For true n-step training, consider using PPOAgent instead,
+# which supports configurable GAE (Generalized Advantage Estimation)
+# with a lambda parameter that smoothly interpolates between
+# TD learning and Monte Carlo returns.
+```
+
+::: {.callout-warning}
+## Common Pitfall: ReinforceAgent Uses Full Episode Returns
+
+TF-Agents' `ReinforceAgent` computes returns from the **end of the episode** backward, not from a fixed n-step window. This means:
+
+- **Higher variance** but **lower bias** compared to n-step returns
+- Each training step processes an entire episode
+- No intermediate updates within an episode
+
+For n-step training with TF-Agents, consider using `PPOAgent` with `use_gae=True` and `lambd=0.95`, which implements Generalized Advantage Estimation — a smooth interpolation between TD learning and Monte Carlo returns.
+:::
+
+### Return Normalization
+
+The `normalize_returns=True` parameter is crucial for stable training. Here's what it does:
+
+```{python}
+#| label: code-normalize-returns-explanation
+#| eval: true
+# Inside ReinforceAgent.train(), when normalize_returns=True:
+#
+# advantages = returns - values          # Raw advantages
+# mean_adv = tf.reduce_mean(advantages)  # Compute mean
+# std_adv = tf.math.reduce_std(advantages)  # Compute std
+# advantages = (advantages - mean_adv) / (std_adv + 1e-8)  # Normalize
+#
+# This ensures:
+# 1. Advantages have zero mean → no systematic bias in updates
+# 2. Advantages have unit variance → consistent gradient scale
+# 3. Training is stable across environments with different reward scales
+```
+
+::: {.callout-tip}
+## Pro Tip: When to Disable Return Normalization
+
+Keep `normalize_returns=True` for most environments. Consider disabling it only when:
+
+- Your environment has **binary rewards** (+1 for success, 0 for failure) — normalization is unnecessary
+- You're using a **custom reward shaping** that already produces normalized rewards
+- You're debugging and want to see the raw advantage values
+
+In 95% of cases, `normalize_returns=True` is the right choice.
+:::
+
+---
+
+## TF-Agents Replay Buffer for A2C {#sec-replay-buffer}
+
+Reinforcement learning agents need a way to store and retrieve experience. TF-Agents provides `ReplayBuffer` as a standardized interface for this purpose. For on-policy methods like A2C, the replay buffer plays a specific role: it holds the most recent episode's experience for training, then gets cleared.
+
+### Creating a Replay Buffer
+
+```{python}
+#| label: code-replay-buffer
+#| eval: true
+from tf_agents.replay_buffers import tf_uniform_replay_buffer
+
+# Create a replay buffer that holds one episode's worth of data
+replay_buffer = tf_uniform_replay_buffer.TFUniformReplayBuffer(
+    data_spec=tf_agent.collect_data_spec,
+    batch_size=train_env.batch_size,
+    max_length=200  # Enough for one CartPole episode (max 200 steps)
+)
+```
+
+::: {.callout-note}
+## How It Works: ReplayBuffer Components
+
+The `TFUniformReplayBuffer` has three key components:
+
+| Component | Role |
+|-----------|------|
+| `data_spec` | Describes the structure of each stored item (observation, action, reward, etc.) |
+| `batch_size` | Number of parallel environments (1 for single env) |
+| `max_length` | Maximum number of timesteps stored per environment |
+
+The `data_spec` comes from `tf_agent.collect_data_spec`, which is a `Trajectory` specification that includes:
+
+- `step_type`: Whether this is FIRST, MID, or LAST step
+- `observation`: The environment observation
+- `action`: The action taken
+- `reward`: The reward received
+- `discount`: The discount factor
+- `next_step_type`: The type of the next step
+- `next_observation`: The next observation
+- `next_reward`: The next reward
+- `next_discount`: The next discount
+
+This is TF-Agents' standardized way of representing experience — every agent, driver, and replay buffer speaks the same `Trajectory` language.
+:::
+
+### The Collect-Then-Train Pattern
+
+For on-policy methods, TF-Agents follows a **collect-then-train** pattern:
+
+```
+┌──────────────┐     ┌──────────────┐     ┌──────────────┐
+│   COLLECT    │────▶│    STORE     │────▶│    TRAIN     │
+│              │     │              │     │              │
+│ Run policy   │     │ Add to       │     │ Sample from  │
+│ for one      │     │ replay       │     │ replay       │
+│ episode      │     │ buffer       │     │ buffer       │
+└──────────────┘     └──────────────┘     └──────────────┘
+                           │
+                           ▼
+                    ┌──────────────┐
+                    │    CLEAR     │
+                    │              │
+                    │ Clear buffer │
+                    │ for next     │
+                    │ episode      │
+                    └──────────────┘
+```
+
+```{python}
+#| label: code-collect-then-train
+#| eval: true
+from tf_agents.drivers import dynamic_episode_driver
+
+# Step 1–2: Collect one episode into the replay buffer via a driver
+collect_driver = dynamic_episode_driver.DynamicEpisodeDriver(
+    train_env,
+    tf_agent.collect_policy,
+    num_episodes=1,
+    observers=[replay_buffer.add_batch]
+)
+replay_buffer.clear()
+collect_driver.run()
+
+# Step 3: Gather the full episode ([B, T, ...] shape required by ReinforceAgent)
+experience = replay_buffer.gather_all()
+
+# Step 4: Train
+train_loss = tf_agent.train(experience)
+print(f"Train loss: {float(train_loss.loss.numpy()):.3f}")
+
+# Step 5: Clear the buffer for the next episode
+replay_buffer.clear()
+```
+
+### as_dataset() for Efficient Sampling
+
+The `as_dataset()` method converts the replay buffer into a `tf.data.Dataset`, which provides efficient batching, prefetching, and parallel data loading:
+
+```{python}
+#| label: code-as-dataset
+#| eval: true
+from tf_agents.drivers import dynamic_episode_driver
+
+# Ensure the buffer has data before sampling
+if int(replay_buffer.num_frames().numpy()) == 0:
+    _seed_driver = dynamic_episode_driver.DynamicEpisodeDriver(
+        train_env, tf_agent.collect_policy, num_episodes=1,
+        observers=[replay_buffer.add_batch])
+    _seed_driver.run()
+
+# Create an iterator for sampling
+dataset = replay_buffer.as_dataset(
+    sample_batch_size=1,
+    num_steps=2,
+    num_parallel_calls=3
+).prefetch(3)
+
+iterator = iter(dataset)
+
+# Sample a batch of experience
+experience, _ = next(iterator)
+
+print(f"Experience shape: {experience.observation.shape}")
+print(f"Experience rewards: {experience.reward.shape}")
+```
+
+::: {.callout-note}
+## How It Works: as_dataset() Parameters
+
+| Parameter | Role |
+|-----------|------|
+| `sample_batch_size` | Number of trajectories to sample per batch |
+| `num_steps` | Number of consecutive timesteps per sample (None = full episode) |
+| `num_parallel_calls` | Number of parallel threads for data loading |
+
+The `.prefetch(3)` call tells TensorFlow to prepare the next 3 batches in the background, so data loading doesn't block training. This is a standard TensorFlow optimization that keeps the GPU fed with data.
+:::
+
+::: {.callout-warning}
+## Common Pitfall: On-Policy Replay Buffer Size
+
+For on-policy methods like A2C, the replay buffer should hold **only the most recent episode**. Unlike off-policy methods (DQN, SAC) that benefit from large buffers containing thousands of transitions, on-policy methods need fresh data from the current policy.
+
+Setting `max_length` too large wastes memory. Setting it too small truncates episodes. A safe choice is the environment's maximum episode length (200 for CartPole-v1).
+:::
+
+---
+
+## Automatic Data Collection with Drivers {#sec-drivers}
+
+Manually writing the collection loop (reset, step, store, check done, repeat) is tedious and error-prone. TF-Agents provides **Drivers** — components that automate the data collection process. For episode-based collection, `DynamicEpisodeDriver` is the right choice.
+
+### DynamicEpisodeDriver: Collecting Episodes Automatically
+
+```{python}
+#| label: code-dynamic-episode-driver
+#| eval: true
+from tf_agents.drivers import dynamic_episode_driver
+
+# Create a driver that collects exactly 1 episode per run() call
+driver = dynamic_episode_driver.DynamicEpisodeDriver(
+    train_env,
+    tf_agent.collect_policy,
+    num_episodes=1,
+    observers=[replay_buffer.add_batch]
+)
+```
+
+::: {.callout-note}
+## How It Works: DynamicEpisodeDriver
+
+The `DynamicEpisodeDriver` automates the entire collection loop:
+
+1. **Reset**: Calls `env.reset()` to start a new episode.
+2. **Policy action**: Calls `policy.action(time_step)` to get an action.
+3. **Environment step**: Calls `env.step(action)` to execute the action.
+4. **Observer notification**: Calls each observer (like `replay_buffer.add_batch`) with the resulting trajectory.
+5. **Done check**: If the episode ended, it either resets (to collect more episodes) or stops.
+6. **Repeat**: Continues until `num_episodes` episodes have been collected.
+
+The key insight is the **observer pattern**: the driver doesn't know or care what happens with the collected data. It simply produces trajectories and notifies all registered observers. This decouples collection from storage, making the system modular and extensible.
+:::
+
+### The Observer Pattern with Metrics
+
+Observers are functions that receive trajectories and do something with them. Common observers include:
+
+```{python}
+#| label: code-observers
+#| eval: true
+from tf_agents.metrics import tf_metrics
+
+# Create metrics to track
+avg_return_metric = tf_metrics.AverageReturnMetric(buffer_size=100)
+avg_length_metric = tf_metrics.AverageEpisodeLengthMetric(buffer_size=100)
+
+# Create driver with multiple observers
+driver = dynamic_episode_driver.DynamicEpisodeDriver(
+    train_env,
+    tf_agent.collect_policy,
+    num_episodes=1,
+    observers=[
+        replay_buffer.add_batch,      # Store experience
+        avg_return_metric,            # Track average return
+        avg_length_metric,            # Track episode length
+    ]
+)
+
+# Run the driver (collects 1 episode)
+driver.run()
+
+# Read the metrics
+print(f"Average return: {float(avg_return_metric.result().numpy()):.1f}")
+print(f"Average length: {float(avg_length_metric.result().numpy()):.1f}")
+```
+
+::: {.callout-note}
+## How It Works: TF-Agents Metrics
+
+TF-Agents provides several built-in metrics that act as observers:
+
+| Metric | What It Tracks |
+|--------|---------------|
+| `AverageReturnMetric` | Rolling average of episode returns |
+| `AverageEpisodeLengthMetric` | Rolling average of episode lengths |
+| `NumberOfEpisodesMetric` | Total number of episodes completed |
+| `EnvironmentStepsMetric` | Total number of environment steps |
+| `AverageReturnActiveEnvMetric` | Average return for multi-env setups |
+
+Each metric maintains a buffer (specified by `buffer_size`) of recent values and computes the average. The `result()` method returns the current average as a TensorFlow scalar.
+:::
+
+### How Drivers Automate the Collection Loop
+
+Here's the complete picture of how a driver replaces manual collection code:
+
+**Without Driver (Manual)**:
+
+```{python}
+#| label: code-manual-collection
+#| eval: true
+from tf_agents.trajectories import trajectory as trajectory_lib
+
+# This is what you'd write without a driver:
+time_step = train_env.reset()
+steps_collected = 0
+while not time_step.is_last():
+    action_step = tf_agent.collect_policy.action(time_step)
+    next_time_step = train_env.step(action_step.action)
+    traj = trajectory_lib.from_transition(time_step, action_step, next_time_step)
+    replay_buffer.add_batch(traj)  # Manual storage
+    time_step = next_time_step
+    steps_collected += 1
+print(f"Manually collected {steps_collected} steps")
+```
+
+**With Driver (Automated)**:
+
+```{python}
+#| label: code-driver-collection
+#| eval: true
+# This is all you need with a driver:
+driver.run()  # That's it!
+```
+
+The driver handles all the bookkeeping: resetting the environment, calling the policy, stepping the environment, creating trajectories, notifying observers, and detecting episode boundaries. This is one of TF-Agents' biggest productivity gains.
+
+---
+
+## The TF-Agents A2C Training Loop {#sec-training-loop}
+
+Now let's put all the pieces together into a complete training loop. TF-Agents structures training differently from from-scratch implementations. Instead of collecting n-step chunks and training inline, TF-Agents follows a clean **collect-then-train** pattern using its modular components.
+
+### The Complete Training Pattern
+
+```{python}
+#| label: code-complete-a2c-training
+#| eval: true
+import numpy as np
+
+# Reset metrics
+avg_return_metric.reset()
+
+# Training loop
+num_iterations = 30
+returns_history = []
+
+for iteration in range(num_iterations):
+    # Phase 1: Collect one episode using the driver
+    driver.run()
+
+    # Phase 2: Gather the full episode ([B, T, ...] for ReinforceAgent)
+    experience = replay_buffer.gather_all()
+
+    # Phase 3: Train the agent
+    train_loss = tf_agent.train(experience)
+
+    # Phase 4: Clear the replay buffer for the next episode
+    replay_buffer.clear()
+
+    # Record metrics
+    current_return = float(avg_return_metric.result().numpy())
+    returns_history.append(current_return)
+
+    if (iteration + 1) % 10 == 0:
+        print(f"Iteration {iteration+1:4d} | "
+              f"Avg Return: {current_return:.1f} | "
+              f"Train Loss: {float(train_loss.loss.numpy()):.3f}")
+```
+
+::: {.callout-note}
+## How It Works: The Four-Phase Pattern
+
+Every TF-Agents on-policy training loop follows this pattern:
+
+**Phase 1: Collect** — The driver runs the collect policy for a specified number of episodes, storing trajectories in the replay buffer via observers.
+
+**Phase 2: Sample** — The replay buffer is converted to a dataset and sampled. For on-policy methods, we typically sample the entire episode (`num_steps=None`).
+
+**Phase 3: Train** — The agent's `train()` method computes the loss (actor + critic), calculates gradients, and applies them via the optimizer. It returns a `LossInfo` namedtuple containing the total loss and any sub-components.
+
+**Phase 4: Clear** — The replay buffer is cleared, making room for the next episode's data. This is crucial for on-policy methods — we never train on stale data.
+:::
+
+### How agent.train() Handles Actor-Critic Updates Internally
+
+When you call `tf_agent.train(experience)`, here's what happens inside `ReinforceAgent`:
+
+```{python}
+#| label: code-train-internal
+#| eval: true
+# Simplified view of what ReinforceAgent.train() does internally:
+#
+# def train(self, experience, weights=None):
+#     # 1. Extract components from the experience trajectory
+#     time_steps = experience.step_type
+#     observations = experience.observation
+#     actions = experience.action
+#     rewards = experience.reward
+#     discounts = experience.discount
+#
+#     # 2. Run the value network on all states
+#     value_preds, _ = self._value_network(
+#         observations, step_type=time_steps)
+#
+#     # 3. Compute returns by working backwards through episode
+#     returns = self._compute_returns(
+#         rewards, discounts, value_preds)
+#
+#     # 4. Compute advantages
+#     advantages = returns - value_preds
+#
+#     # 5. Normalize advantages if configured
+#     if self._normalize_returns:
+#         advantages = (advantages - tf.reduce_mean(advantages)) / \
+#                      (tf.math.reduce_std(advantages) + 1e-8)
+#
+#     # 6. Run the actor network to get action distribution
+#     action_distribution, _ = self._actor_network(
+#         observations, step_type=time_steps)
+#
+#     # 7. Compute log probabilities of taken actions
+#     log_probs = action_distribution.log_prob(actions)
+#
+#     # 8. Compute actor loss: -E[log π(a|s) · A(s,a)]
+#     actor_loss = -tf.reduce_mean(log_probs * advantages)
+#
+#     # 9. Compute value loss: E[(V(s) - return)²]
+#     value_loss = tf.reduce_mean((returns - value_preds) ** 2)
+#
+#     # 10. Total loss
+#     total_loss = actor_loss + value_loss
+#
+#     # 11. Compute and apply gradients
+#     grads = tape.gradient(total_loss, trainable_variables)
+#     optimizer.apply_gradients(zip(grads, trainable_variables))
+#
+#     return LossInfo(total_loss, actor_loss, value_loss)
+```
+
+::: {.callout-note}
+## Key Insight: The LossInfo Return Value
+
+`tf_agent.train()` returns a `LossInfo` object that contains:
+
+- `loss`: The total loss (actor + value)
+- `policy_loss`: The actor loss component
+- `value_loss`: The value loss component
+
+You can access these as attributes:
+
+```python
+train_loss = tf_agent.train(experience)
+print(f"Total loss: {train_loss.loss.numpy()}")
+print(f"Actor loss: {train_loss.policy_loss.numpy()}")
+print(f"Value loss: {train_loss.value_loss.numpy()}")
+```
+
+This is useful for monitoring training — if the value loss is much larger than the actor loss, the critic may need a higher learning rate or more training.
+:::
+
+---
+
+## On-Policy vs Off-Policy in TF-Agents {#sec-on-policy-vs-off-policy}
+
+Understanding the on-policy vs. off-policy distinction is crucial for choosing the right TF-Agents agent and configuring it correctly.
+
+### The Fundamental Difference
+
+**On-policy** algorithms learn about the policy they are currently following. They collect data using the current policy, train on that data, and then discard it. The data and the policy are always in sync.
+
+**Off-policy** algorithms can learn about a policy different from the one that generated the data. They maintain a replay buffer of past experiences and can sample from it repeatedly.
+
+::: {.callout-note}
+## Key Insight: The Cooking Analogy
+
+Imagine you're learning to cook:
+
+- **On-policy**: You cook a dish, taste it, adjust the recipe, and cook it again from scratch. You never reuse dishes made with old recipes — each iteration uses fresh ingredients and the current recipe.
+- **Off-policy**: You keep a library of all dishes you've ever cooked. When developing a new recipe, you study dishes made weeks ago with completely different recipes. You're learning from a broader dataset, but you need to be careful — a dish that worked with the old recipe might not be relevant to the new one.
+:::
+
+### TF-Agents Agents by Policy Type
+
+| Agent | Type | Replay Buffer | TF-Agents Module |
+|-------|------|---------------|------------------|
+| `ReinforceAgent` | On-policy | Episode buffer | `tf_agents.agents.reinforce` |
+| `PPOAgent` | On-policy | Episode buffer | `tf_agents.agents.ppo` |
+| `DqnAgent` | Off-policy | Large buffer | `tf_agents.agents.dqn` |
+| `DdpgAgent` | Off-policy | Large buffer | `tf_agents.agents.ddpg` |
+| `SacAgent` | Off-policy | Large buffer | `tf_agents.agents.sac` |
+| `TdacAgent` | Off-policy | Large buffer | `tf_agents.agents.tdac` |
+
+: TF-Agents agents categorized by on-policy vs. off-policy type. {#tbl-tf-agents-agents}
+
+### When to Use Which Agent in TF-Agents
+
+| Scenario | Recommended TF-Agents Agent | Why |
+|----------|---------------------------|-----|
+| Discrete actions, simple environment | `ReinforceAgent` | Simple, stable, easy to tune |
+| Discrete actions, need sample efficiency | `PPOAgent` | Multiple epochs per batch |
+| Continuous control, need sample efficiency | `SacAgent` | Off-policy, entropy maximization |
+| Continuous control, deterministic policy | `DdpgAgent` | Deterministic actor |
+| Just starting with RL | `ReinforceAgent` | Minimal configuration needed |
+| Production system, discrete actions | `PPOAgent` | Industry standard for on-policy |
+
+: Practical guide to choosing TF-Agents agents. {#tbl-agent-selection}
+
+::: {.callout-tip}
+## Pro Tip: The TF-Agents Configuration Pattern
+
+All TF-Agents agents follow the same configuration pattern:
+
+```{python}
+#| label: code-agent-pattern
+#| eval: true
+# 1. Create environment
+env = tf_py_environment.TFPyEnvironment(suite_gym.load('CartPole-v1'))
+
+# 2. Create networks
+actor_net = actor_distribution_network.ActorDistributionNetwork(
+    env.observation_spec(), env.action_spec(), fc_layer_params=(64, 64))
+
+# 3. Create optimizer
+optimizer = tf.keras.optimizers.Adam(learning_rate=1e-3)
+
+# 4. Create agent
+agent = reinforce_agent.ReinforceAgent(
+    env.time_step_spec(), env.action_spec(),
+    actor_network=actor_net, optimizer=optimizer)
+
+# 5. Initialize
+agent.initialize()
+```
+
+This pattern works for **every** TF-Agents agent. Swap `ReinforceAgent` for `PPOAgent`, `DqnAgent`, or `SacAgent`, and the rest of the structure stays the same. This is the power of TF-Agents' modular design.
+:::
+
+### Trade-offs in TF-Agents Implementation
+
+| Aspect | On-Policy (A2C/PPO) | Off-Policy (DQN/SAC) |
+|--------|---------------------|---------------------|
+| Data collection | Fresh data every iteration | Reuse old data |
+| Replay buffer | Small (episode-sized) | Large (100K-1M transitions) |
+| Driver type | `DynamicEpisodeDriver` | `DynamicStepDriver` |
+| Training stability | Generally stable | Requires target networks |
+| Sample efficiency | Lower | Higher |
+| Hyperparameter tuning | Easier | More sensitive |
+| Parallel training | Easy (multiple envs) | Easy (large buffer) |
+
+---
+
+## Complete End-to-End A2C Example {#sec-complete-example}
+
+Let's build a complete, working A2C training pipeline using **only** TF-Agents components. This is a production-ready implementation that you can adapt to any environment.
+
+### Full Setup and Imports
+
+```{python}
+#| label: code-a2c-full-setup
+#| eval: true
+import os
+import tensorflow as tf
+import numpy as np
+import matplotlib.pyplot as plt
+
+# TF-Agents imports
+from tf_agents.environments import suite_gym
+from tf_agents.environments import tf_py_environment
+from tf_agents.networks import actor_distribution_network
+from tf_agents.networks import value_network
+from tf_agents.agents.reinforce import reinforce_agent
+from tf_agents.replay_buffers import tf_uniform_replay_buffer
+from tf_agents.drivers import dynamic_episode_driver
+from tf_agents.metrics import tf_metrics
+from tf_agents.utils import common
+
+# Suppress TF warnings for cleaner output
+os.environ['TF_CPP_MIN_LOG_LEVEL'] = '2'
+tf.get_logger().setLevel('ERROR')
+```
+
+### Environment Setup
+
+```{python}
+#| label: code-a2c-env-setup
+#| eval: true
+# Create training environment
+train_py_env = suite_gym.load('CartPole-v1')
+train_env = tf_py_environment.TFPyEnvironment(train_py_env)
+
+# Create evaluation environment (separate instance)
+eval_py_env = suite_gym.load('CartPole-v1')
+eval_env = tf_py_environment.TFPyEnvironment(eval_py_env)
+
+print(f"Observation spec: {train_env.observation_spec()}")
+print(f"Action spec: {train_env.action_spec()}")
+print(f"Time step spec: {train_env.time_step_spec()}")
+```
+
+::: {.callout-note}
+## How It Works: TF-Agents Environment Specs
+
+TF-Agents wraps Gymnasium environments to provide TensorFlow-compatible specs:
+
+- `observation_spec()`: Describes the shape and dtype of observations. For CartPole: `(4,)` float32.
+- `action_spec()`: Describes valid actions. For CartPole: `BoundedArraySpec` with 2 discrete actions.
+- `time_step_spec()`: Describes the full time step structure, including observation, reward, discount, and step type.
+
+These specs are the "contracts" that all TF-Agents components use to communicate. The agent, networks, replay buffer, and driver all read from these specs to configure themselves automatically.
+:::
+
+### Network and Agent Creation
+
+```{python}
+#| label: code-a2c-networks-agent
+#| eval: true
+# Create actor network (policy)
+actor_net = actor_distribution_network.ActorDistributionNetwork(
+    train_env.observation_spec(),
+    train_env.action_spec(),
+    fc_layer_params=(64, 64),
+    activation_fn=tf.keras.activations.relu
+)
+
+# Create value network (critic)
+value_net = value_network.ValueNetwork(
+    train_env.observation_spec(),
+    fc_layer_params=(64, 64),
+    activation_fn=tf.keras.activations.relu
+)
+
+# Create optimizer
+optimizer = tf.keras.optimizers.Adam(learning_rate=1e-3)
+
+# Create train step counter
+train_step_counter = tf.Variable(0, dtype=tf.int64)
+
+# Create the A2C agent (ReinforceAgent with value network)
+tf_agent = reinforce_agent.ReinforceAgent(
+    train_env.time_step_spec(),
+    train_env.action_spec(),
+    actor_network=actor_net,
+    value_network=value_net,
+    optimizer=optimizer,
+    gamma=0.99,
+    normalize_returns=True,
+    train_step_counter=train_step_counter,
+    debug_summaries=False,
+    summarize_grads_and_vars=False
+)
+
+# Initialize the agent
+tf_agent.initialize()
+print("A2C Agent initialized successfully")
+```
+
+### Replay Buffer and Driver
+
+```{python}
+#| label: code-a2c-buffer-driver
+#| eval: true
+# Create replay buffer (holds one episode)
+replay_buffer = tf_uniform_replay_buffer.TFUniformReplayBuffer(
+    data_spec=tf_agent.collect_data_spec,
+    batch_size=train_env.batch_size,
+    max_length=200  # CartPole max episode length
+)
+
+# Create metrics
+avg_return_metric = tf_metrics.AverageReturnMetric(buffer_size=100)
+avg_length_metric = tf_metrics.AverageEpisodeLengthMetric(buffer_size=100)
+
+# Create driver
+driver = dynamic_episode_driver.DynamicEpisodeDriver(
+    train_env,
+    tf_agent.collect_policy,
+    num_episodes=1,
+    observers=[
+        replay_buffer.add_batch,
+        avg_return_metric,
+        avg_length_metric,
+    ]
+)
+
+print("Replay buffer and driver created")
+```
+
+### Evaluation Function
+
+```{python}
+#| label: code-a2c-eval-function
+#| eval: true
+def evaluate_policy(policy, env, num_episodes=10):
+    """Evaluate a policy by running it for several episodes."""
+    total_returns = []
+
+    for _ in range(num_episodes):
+        time_step = env.reset()
+        episode_return = 0.0
+
+        while not time_step.is_last():
+            action_step = policy.action(time_step)
+            time_step = env.step(action_step.action)
+            episode_return += time_step.reward
+
+        total_returns.append(float(np.asarray(episode_return.numpy()).reshape(-1)[0]))
+
+    return float(np.mean(total_returns)), float(np.std(total_returns))
+```
+
+### The Complete Training Loop
+
+```{python}
+#| label: code-a2c-training-loop
+#| eval: true
+# Training configuration
+num_iterations = 30
+eval_interval = 50
+
+# Storage for results
+returns_history = []
+eval_returns_history = []
+losses_history = []
+
+# Reset metrics
+avg_return_metric.reset()
+avg_length_metric.reset()
+
+print("Starting A2C training...")
+print(f"{'Iteration':>10} | {'Avg Return':>12} | {'Eval Return':>12} | "
+      f"{'Train Loss':>10} | {'Episode Len':>12}")
+print("-" * 70)
+
+for iteration in range(num_iterations):
+    # Phase 1: Collect one episode
+    driver.run()
+
+    # Phase 2: Gather the full episode ([B, T, ...] for ReinforceAgent)
+    experience = replay_buffer.gather_all()
+
+    # Phase 3: Train
+    train_loss = tf_agent.train(experience)
+
+    # Phase 4: Clear replay buffer
+    replay_buffer.clear()
+
+    # Record metrics
+    current_return = float(avg_return_metric.result().numpy())
+    returns_history.append(current_return)
+    losses_history.append(float(train_loss.loss.numpy()))
+
+    # Periodic evaluation
+    if (iteration + 1) % eval_interval == 0:
+        eval_mean, eval_std = evaluate_policy(
+            tf_agent.policy, eval_env, num_episodes=5)
+        eval_mean = float(np.asarray(eval_mean).reshape(-1)[0])
+        eval_std = float(np.asarray(eval_std).reshape(-1)[0])
+        eval_returns_history.append((iteration + 1, eval_mean, eval_std))
+
+        print(f"{iteration+1:10d} | {current_return:12.1f} | "
+              f"{eval_mean:12.1f} ± {eval_std:.1f} | "
+              f"{float(train_loss.loss.numpy()):10.3f} | "
+              f"{float(avg_length_metric.result().numpy()):12.1f}")
+```
+
+### Visualization
+
+```{python}
+#| label: code-a2c-visualization
+#| eval: true
+fig, axes = plt.subplots(1, 3, figsize=(15, 4))
+
+# Plot 1: Training returns
+window = 20
+if len(returns_history) >= window:
+    smoothed = np.convolve(returns_history, np.ones(window)/window,
+                           mode='valid')
+    axes[0].plot(returns_history, alpha=0.3, label='Raw', color='blue')
+    axes[0].plot(range(window-1, len(returns_history)), smoothed,
+                 label='Smoothed', linewidth=2, color='darkblue')
+axes[0].axhline(200, color='r', linestyle='--', alpha=0.5,
+                label='Max (200)')
+axes[0].set_xlabel('Iteration')
+axes[0].set_ylabel('Episode Return')
+axes[0].set_title('A2C Training: Returns')
+axes[0].legend()
+axes[0].grid(True, alpha=0.3)
+
+# Plot 2: Training loss
+if len(losses_history) >= window:
+    smoothed_loss = np.convolve(losses_history, np.ones(window)/window,
+                                mode='valid')
+    axes[1].plot(range(window-1, len(losses_history)), smoothed_loss,
+                 linewidth=2, color='darkred')
+axes[1].set_xlabel('Training Step')
+axes[1].set_ylabel('Total Loss')
+axes[1].set_title('A2C Training: Loss')
+axes[1].grid(True, alpha=0.3)
+
+# Plot 3: Evaluation returns
+if eval_returns_history:
+    eval_iters = [x[0] for x in eval_returns_history]
+    eval_means = [x[1] for x in eval_returns_history]
+    eval_stds = [x[2] for x in eval_returns_history]
+    axes[2].errorbar(eval_iters, eval_means, yerr=eval_stds,
+                     fmt='o-', capsize=5, linewidth=2, color='green')
+    axes[2].axhline(200, color='r', linestyle='--', alpha=0.5,
+                    label='Max (200)')
+axes[2].set_xlabel('Iteration')
+axes[2].set_ylabel('Eval Return')
+axes[2].set_title('A2C Evaluation')
+axes[2].legend()
+axes[2].grid(True, alpha=0.3)
+
+plt.tight_layout()
+plt.savefig('chapter_08_a2c_results.png', dpi=150)
+print("Saved results to chapter_08_a2c_results.png")
+```
+
+::: {.callout-note}
+## How It Works: Reading the Training Plots
+
+**Returns plot**: Look for a steady upward trend. The smoothed line should approach the maximum return (200 for CartPole). If the raw returns are noisy but the smoothed line is climbing, training is working correctly.
+
+**Loss plot**: The total loss should decrease over time, but don't expect it to reach zero. The loss represents how much the policy needs to change — as the policy improves, the required changes become smaller.
+
+**Evaluation plot**: The evaluation returns (with error bars) show how the trained policy performs on unseen episodes. The error bars indicate variance across evaluation episodes. A well-trained agent should have high mean returns with small error bars.
+:::
+
+---
+
+## Advanced A2C Features {#sec-advanced-features}
+
+Now that we have a working A2C pipeline, let's explore the advanced features that can significantly improve training performance.
+
+### Entropy Regularization for Exploration
+
+Entropy measures how "spread out" the policy distribution is. High entropy means the policy is uncertain and explores more; low entropy means the policy is confident and exploits.
+
+```{python}
+#| label: code-entropy-regularization
+#| eval: true
+# TF-Agents' ReinforceAgent doesn't have a built-in entropy regularization
+# parameter, but you can add it by subclassing the agent or by modifying
+# the loss computation. Here's the conceptual approach:
+#
+# In the agent's train() method, after computing the standard losses:
+#
+#     action_distribution, _ = self._actor_network(observations, ...)
+#     entropy = tf.reduce_mean(action_distribution.entropy())
+#
+#     # Add entropy bonus to total loss (negative because we minimize)
+#     entropy_coef = 0.01
+#     total_loss = actor_loss + value_loss - entropy_coef * entropy
+#
+# The entropy bonus encourages the policy to maintain a diverse action
+# distribution, preventing premature convergence to suboptimal behaviors.
+```
+
+::: {.callout-note}
+## Key Insight: Why Entropy Matters
+
+Think of entropy as a **curiosity bonus**. Without it, the agent might quickly converge to a single action ("always push right") and never discover that pushing left is sometimes better. The entropy bonus says: *"Keep your options open — don't be too sure about any single action."*
+
+Typical values for `entropy_coef`:
+
+| Environment Type | Entropy Coefficient |
+|-----------------|-------------------|
+| Simple (CartPole) | 0.001 - 0.01 |
+| Complex (Atari) | 0.01 - 0.1 |
+| Continuous control | 0.1 - 0.5 |
+:::
+
+### Value Loss Coefficient Tuning
+
+The value loss coefficient controls how much the critic's gradient contributes to the total update. A higher value means the critic learns faster; a lower value means the actor dominates.
+
+```{python}
+#| label: code-value-loss-coef
+#| eval: true
+# In TF-Agents' ReinforceAgent, the value loss is combined with the actor
+# loss with equal weighting (1:1). You can adjust this by subclassing:
+#
+#     value_coef = 0.5  # Typical value
+#     total_loss = actor_loss + value_coef * value_loss
+#
+# Tuning guide:
+# - If the critic's predictions are poor (high value loss), increase value_coef
+# - If the actor isn't learning (high actor loss), decrease value_coef
+# - A good starting point is 0.5, which gives the critic half the gradient
+#   weight of the actor
+```
+
+::: {.callout-tip}
+## Pro Tip: Monitoring the Critic
+
+Watch the ratio of value loss to actor loss during training:
+
+```{python}
+#| label: code-monitor-critic
+#| eval: true
+# Ensure we have a recent train_loss (self-contained)
+if 'train_loss' not in globals() or train_loss is None:
+    replay_buffer.clear()
+    driver.run()
+    train_loss = tf_agent.train(replay_buffer.gather_all())
+    replay_buffer.clear()
+
+value_loss = float(train_loss.extra.value_estimation_loss.numpy())
+actor_loss = float(train_loss.extra.policy_gradient_loss.numpy())
+ratio = value_loss / (actor_loss + 1e-8)
+print(f"Value/actor loss ratio: {ratio:.3f}")
+
+if ratio > 10:
+    print("Warning: Critic loss is much higher than actor loss")
+    print("Consider increasing critic learning rate or value_coef")
+elif ratio < 0.1:
+    print("Warning: Critic loss is much lower than actor loss")
+    print("Consider decreasing critic learning rate or value_coef")
+```
+
+A healthy ratio is between 0.1 and 10. If the critic is far behind, the advantages will be noisy and the actor won't learn effectively.
+:::
+
+### n-Step Returns Configuration
+
+While `ReinforceAgent` uses full episode returns by default, you can configure the collection process to produce n-step returns using TF-Agents' `StepMetric` and custom observers.
+
+```{python}
+#| label: code-nstep-config
+#| eval: true
+# For true n-step returns in TF-Agents, the recommended approach is to use
+# PPOAgent with GAE (Generalized Advantage Estimation):
+#
+# from tf_agents.agents.ppo import ppo_agent
+#
+# ppo_agent = ppo_agent.PPOAgent(
+#     train_env.time_step_spec(),
+#     train_env.action_spec(),
+#     optimizer=optimizer,
+#     actor_net=actor_net,
+#     value_net=value_net,
+#     use_gae=True,           # Enable Generalized Advantage Estimation
+#     use_td_lambda_return=True,
+#     gamma=0.99,
+#     lambd=0.95,             # GAE lambda parameter
+#     ...
+# )
+#
+# GAE with lambda=0.95 is approximately equivalent to a 5-10 step return,
+# but with a smooth exponential decay rather than a hard cutoff.
+```
+
+::: {.callout-note}
+## Key Insight: GAE as Smooth n-Step
+
+GAE (Generalized Advantage Estimation) is a more sophisticated version of n-step returns. Instead of a hard cutoff at step $n$, GAE uses an exponential decay:
+
+$$\hat{A}_t = \delta_t + (\gamma\lambda)\delta_{t+1} + (\gamma\lambda)^2\delta_{t+2} + \cdots$$
+
+The parameter $\lambda$ controls the decay rate:
+
+- $\lambda = 0$: Pure 1-step TD (only the immediate TD error)
+- $\lambda = 0.95$: The sweet spot — mostly Monte Carlo with some TD regularization
+- $\lambda = 1$: Pure Monte Carlo (full episode returns)
+
+This is more flexible than fixed n-step returns because you can tune the bias-variance tradeoff continuously.
+:::
+
+### Gradient Clipping
+
+Gradient clipping prevents any single update from being too large, which can destabilize training.
+
+```{python}
+#| label: code-gradient-clipping
+#| eval: true
+# TF-Agents' ReinforceAgent doesn't have built-in gradient clipping,
+# but you can add it by wrapping the optimizer:
+#
+# class ClippedAdam(tf.keras.optimizers.Adam):
+#     def __init__(self, learning_rate=1e-3, clip_norm=1.0, **kwargs):
+#         super().__init__(learning_rate=learning_rate, **kwargs)
+#         self.clip_norm = clip_norm
+#
+#     def _resource_apply_dense(self, grad, var, **kwargs):
+#         # Clip gradients by global norm before applying
+#         clipped_grads, _ = tf.clip_by_global_norm(grad, self.clip_norm)
+#         return super()._resource_apply_dense(clipped_grads, var, **kwargs)
+#
+# optimizer = ClippedAdam(learning_rate=1e-3, clip_norm=1.0)
+#
+# Alternatively, you can clip gradients in a custom training loop:
+# with tf.GradientTape() as tape:
+#     loss = compute_loss(experience)
+# grads = tape.gradient(loss, agent.variables)
+# clipped_grads, _ = tf.clip_by_global_norm(grads, clip_norm=1.0)
+# optimizer.apply_gradients(zip(clipped_grads, agent.variables))
+```
+
+::: {.callout-warning}
+## Common Pitfall: Gradient Explosion in Actor-Critic
+
+Actor-Critic methods can experience gradient explosions when:
+
+1. **The critic is poorly trained**: Large value prediction errors produce large advantages, which produce large gradients.
+2. **The reward scale is wrong**: Environments with large rewards (e.g., +100 per step) produce proportionally large gradients.
+3. **The learning rate is too high**: Even moderate gradients can cause large parameter updates with a high learning rate.
+
+Gradient clipping is a safety net, not a cure. If you need heavy clipping, first check:
+- Is the critic learning properly? (Monitor value loss)
+- Is the reward scale reasonable? (Normalize if needed)
+- Is the learning rate appropriate? (Try reducing by 10x)
+:::
+
+### Checkpointing and Saving
+
+TF-Agents provides built-in support for saving and loading trained agents:
+
+```{python}
+#| label: code-checkpointing
+#| eval: true
+import tempfile
+from tf_agents.utils import common
+
+# Create a checkpoint directory
+checkpoint_dir = os.path.join(tempfile.gettempdir(), 'a2c_checkpoint')
+os.makedirs(checkpoint_dir, exist_ok=True)
+
+# Create a Checkpointer
+checkpointer = common.Checkpointer(
+    ckpt_dir=checkpoint_dir,
+    agent=tf_agent,
+    global_step=train_step_counter
+)
+
+# Save the agent
+checkpointer.save(global_step=train_step_counter.numpy())
+print(f"Agent saved to {checkpoint_dir}")
+
+# Load the agent later (TF-Agents uses initialize_or_restore)
+checkpointer.initialize_or_restore()
+print("Agent restored")
+```
+
+::: {.callout-tip}
+## Pro Tip: Checkpointing Strategy
+
+Save checkpoints at regular intervals during training, not just at the end:
+
+```{python}
+#| label: code-checkpoint-strategy
+#| eval: true
+# Save periodically during training (demo: always save once here)
+step = int(train_step_counter.numpy())
+checkpointer.save(global_step=step)
+print(f"Checkpoint saved at step {step}")
+```
+
+This way, if training crashes, you can resume from the last checkpoint instead of starting over.
+:::
+
+---
+
+## Chapter Summary {#sec-chapter-summary}
+
+Let's review the key ideas from this chapter:
+
+1. **Actor-Critic architecture**: A single conceptual framework with two components — the actor (policy) and the critic (value function). TF-Agents implements these as `ActorDistributionNetwork` and `ValueNetwork`, which handle distribution outputs and spec processing automatically.
+
+2. **Advantage function**: $A(s, a) = G_t - V(s)$, approximated by the TD error. This provides immediate, low-variance feedback to the actor at every timestep, rather than waiting for episode completion like REINFORCE.
+
+3. **TF-Agents ReinforceAgent as A2C**: Despite its name, `ReinforceAgent` with a `value_network` implements A2C-style training. The agent internally computes advantages, normalizes returns, and combines actor and value losses.
+
+4. **Replay Buffer for on-policy methods**: `TFUniformReplayBuffer` stores the most recent episode's experience. The `as_dataset()` method provides efficient sampling via TensorFlow's data pipeline.
+
+5. **Drivers automate collection**: `DynamicEpisodeDriver` handles the entire collection loop — resetting, stepping, storing, and detecting episode boundaries. The observer pattern decouples collection from storage.
+
+6. **Collect-then-train pattern**: TF-Agents structures training as four phases: collect (driver), sample (replay buffer), train (agent), and clear (replay buffer). This pattern is consistent across all on-policy agents.
+
+7. **On-policy vs. off-policy**: On-policy agents (ReinforceAgent, PPOAgent) use fresh data and are stable but sample-inefficient. Off-policy agents (DqnAgent, SacAgent) reuse old data and are sample-efficient but require more careful tuning.
+
+::: {.callout-note}
+## Key Takeaways
+
+- Actor-Critic combines the strengths of value-based and policy gradient methods: the critic's low-variance signal and the actor's direct policy optimization.
+- The advantage function is the heart of A2C — it answers "was this action better or worse than expected?" at every timestep.
+- TF-Agents' modular design (environments, networks, agents, drivers, replay buffers) lets you swap components while keeping the same training loop structure.
+- `ReinforceAgent` with a `value_network` is TF-Agents' A2C implementation. For more advanced features (GAE, multiple epochs), use `PPOAgent`.
+- A2C is on-policy, which means it's stable but requires fresh data at every iteration.
+:::
+
+### Looking Ahead
+
+In the next chapter, we'll explore **Proximal Policy Optimization (PPO)**, which builds on A2C's on-policy foundation but adds a clever clipping mechanism that allows multiple gradient steps per batch of data — dramatically improving sample efficiency while maintaining the stability that makes on-policy methods attractive. PPO uses TF-Agents' `PPOAgent` with Generalized Advantage Estimation (GAE), and we'll see how the same modular components we learned here combine into one of the most widely used RL algorithms in both research and industry.
+
+---
+
+## Exercises {#sec-exercises}
+
+1. **Vary the learning rate**: Experiment with `learning_rate` = 1e-4, 3e-4, 1e-3, 3e-3. How does training speed and stability change? Plot the learning curves for each setting.
+
+2. **Remove the value network**: Create a `ReinforceAgent` without a `value_network` (plain REINFORCE). Compare the training speed and final performance with the A2C version. How much does the critic help?
+
+3. **Change network depth**: Try `fc_layer_params=(32,)`, `(64, 64)`, and `(128, 128, 64)`. How does network capacity affect training? Is there a point of diminishing returns?
+
+4. **Try a different environment**: Replace CartPole with `Acrobot-v1` or `MountainCar-v0`. What changes do you need to make to the network architecture and hyperparameters?
+
+5. **Add gradient clipping**: Implement the `ClippedAdam` optimizer from the advanced features section. Compare training stability with and without clipping, especially at higher learning rates.
+
+6. **Implement entropy regularization**: Subclass `ReinforceAgent` to add an entropy bonus to the loss. How does the entropy coefficient affect the agent's exploration behavior?
+
+7. **Multi-environment collection**: Create a `TFPyEnvironment` with `batch_size=4` parallel environments. Modify the driver to collect from all environments simultaneously. How does this affect training speed?
+
+---
+
+## References
+
+- Mnih, V., et al. (2016). "Asynchronous Methods for Deep Reinforcement Learning." *ICML*.
+- Williams, R.J. (1992). "Simple Statistical Gradient-Following Algorithms for Connectionist Reinforcement Learning." *Machine Learning*, 8(3-4), 229-256.
+- Sutton, R.S. and Barto, A.G. (2018). *Reinforcement Learning: An Introduction*. MIT Press.
+- Gu, S., et al. (2017). "Continuous Deep Q-Learning with Model-based Acceleration." *ICML*.
+- TF-Agents Documentation: https://www.tensorflow.org/agents

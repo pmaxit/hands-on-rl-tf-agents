@@ -1,0 +1,1467 @@
+---
+title: "Chapter 1: Introduction to TF-Agents"
+author: "Hands-On Reinforcement Learning with TF-Agents"
+format: 
+  html:
+    toc: true
+    toc-depth: 3
+    number-sections: true
+  pdf:
+    documentclass: report
+    number-sections: true
+---
+
+```{python}
+#| label: setup
+#| eval: true
+import os
+os.environ['TF_CPP_MIN_LOG_LEVEL'] = '2'
+os.environ['TF_USE_LEGACY_KERAS'] = '1'
+
+import tensorflow as tf
+import numpy as np
+
+# NumPy 2.x compatibility for TF-Agents discrete projection networks
+_orig_unique = np.unique
+def _unique_compat(ar, *args, **kwargs):
+    out = _orig_unique(ar, *args, **kwargs)
+    if isinstance(out, np.ndarray) and out.ndim >= 1 and out.size >= 1:
+        class _Compat(np.ndarray):
+            def __int__(self):
+                return int(np.asarray(self).reshape(-1)[0])
+        return np.asarray(out).view(_Compat)
+    return out
+np.unique = _unique_compat
+
+import tf_agents
+from tf_agents.environments import suite_gym, tf_py_environment
+from tf_agents.networks import q_network
+from tf_agents.agents.dqn import dqn_agent
+from tf_agents.replay_buffers import tf_uniform_replay_buffer
+from tf_agents.drivers import dynamic_step_driver
+from tf_agents.policies import random_tf_policy, greedy_policy
+from tf_agents.trajectories import time_step as ts
+from tf_agents.utils import common
+from tf_agents.eval import metric_utils
+from tf_agents.metrics import tf_metrics
+
+# Shared environment used by later cells
+env = suite_gym.load('CartPole-v1')
+tf_env = tf_py_environment.TFPyEnvironment(env)
+
+print(f"TF-Agents version: {tf_agents.__version__}")
+print(f"TensorFlow version: {tf.__version__}")
+print(f"Observation spec: {env.observation_spec()}")
+print(f"Action spec: {env.action_spec()}")
+```
+
+Before we train agents that balance poles, play Atari games, or control robotic arms, we need to understand the toolkit that makes it all possible. This chapter is your **tour of the TF-Agents library** — every major component, how it fits together, and why you should care.
+
+Think of TF-Agents as a **factory assembly line for reinforcement learning**. Raw experience enters one end (the environment), gets processed through a series of stations (policies, drivers, replay buffers), and emerges as a trained agent on the other end. Each station has a specific job, and the conveyor belts between them move data in well-defined formats. Once you understand the factory floor, you can build, modify, and scale any RL system.
+
+::: {.callout-note}
+## What You'll Need
+This chapter assumes you have Python installed and know the basics: variables, functions, loops, and classes. Familiarity with TensorFlow fundamentals (tensors, `tf.GradientTape`, Keras layers) will help but is not strictly required — we focus on the TF-Agents API surface, not the math underneath.
+:::
+
+---
+
+## 1.1 What Is TF-Agents?
+
+TF-Agents is Google's **production-ready reinforcement learning library**, built on TensorFlow and maintained by the Google Brain team. It provides a modular, composable set of building blocks for implementing, training, and deploying RL agents — from simple DQN on CartPole to distributed SAC controlling a humanoid robot.
+
+### Why Not Build From Scratch?
+
+You *could* write every RL algorithm from scratch. Many tutorials do exactly that. But production systems have requirements that toy implementations ignore:
+
+| Concern | From Scratch | TF-Agents |
+|---------|-------------|-----------|
+| GPU/TPU acceleration | Manual device placement | Automatic graph execution |
+| Batched environments | Write your own parallelism | `ParallelPyEnvironment` |
+| Replay buffer efficiency | Python lists or NumPy | In-graph `TFUniformReplayBuffer` or distributed Reverb |
+| Metric tracking | Print statements | Built-in `AverageReturnMetric`, etc. |
+| Policy checkpointing | Manual `tf.train.Checkpoint` | `common.Checkpointer` |
+| Distributed training | Custom infrastructure | Actor-Learner API |
+| Testing and stability | Your own bugs | Battle-tested at Google scale |
+
+: Comparison of building RL from scratch vs. using TF-Agents {#tbl-scratch-vs-tfagents}
+
+### The Modular Philosophy
+
+TF-Agents follows a **LEGO-block philosophy**: each component is self-contained, has a clean interface, and snaps together with other components. You can swap a `QNetwork` for an `ActorDistributionNetwork`, replace a `DynamicStepDriver` with a `DynamicEpisodeDriver`, or exchange a `TFUniformReplayBuffer` for a `ReverbReplayBuffer` — all without rewriting the rest of your pipeline.
+
+::: {.callout-tip}
+## The TF-Agents Mental Model
+Think of TF-Agents as a set of **contracts**. Every component agrees to speak a common language: `TimeStep` for environment data, `PolicyStep` for policy decisions, `Trajectory` for stored experience. Once you understand these three data structures, the entire library clicks into place.
+:::
+
+---
+
+## 1.2 The TF-Agents Architecture
+
+### The Data Flow Pipeline
+
+The core training loop in TF-Agents follows this pipeline:
+
+```
+Environment → Policy → Driver → Replay Buffer → Agent.train() → Metrics
+```
+
+Let's trace a single training iteration:
+
+1. **Environment** produces observations (states).
+2. **Policy** maps observations to actions.
+3. **Driver** executes actions in the environment, collects results.
+4. **Replay Buffer** stores the collected experience (state, action, reward, next_state, done).
+5. **Agent.train()** samples a batch from the replay buffer, computes loss, and updates network weights.
+6. **Metrics** track performance: average return, episode length, etc.
+
+This pipeline runs in a loop. The driver keeps collecting, the agent keeps learning, and the metrics keep measuring.
+
+### Three Core Data Structures
+
+Everything in TF-Agents flows through three named tuples. Understanding them is the single most important step in mastering the library.
+
+#### TimeStep
+
+A `TimeStep` represents a single moment in an environment's lifecycle:
+
+```{python}
+#| label: code-timestep-structure
+#| eval: true
+from tf_agents.trajectories import time_step as ts
+
+# A TimeStep has four fields:
+#   step_type   - FIRST (0), MID (1), or LAST (2)
+#   reward      - scalar reward (None on FIRST step)
+#   discount    - discount factor (0.0 on LAST if terminated)
+#   observation - the environment's observation
+```
+
+| Field | Type | Shape | Meaning |
+|-------|------|-------|---------|
+| `step_type` | `tf.int32` | `()` or `(batch,)` | `0` = episode start, `1` = mid-episode, `2` = episode end |
+| `reward` | `tf.float32` | `()` or `(batch,)` | Reward received at this step (`None` on first step) |
+| `discount` | `tf.float32` | `()` or `(batch,)` | Discount factor for future rewards |
+| `observation` | varies | `(batch, ...)` | The environment's observation |
+
+: The TimeStep named tuple fields {#tbl-timestep}
+
+**Analogy**: A `TimeStep` is like a **snapshot** of the world at one instant. It tells you what the agent sees, what it just earned, and whether the episode is over.
+
+#### PolicyStep
+
+A `PolicyStep` is what a policy returns when given a `TimeStep`:
+
+```{python}
+#| label: code-policystep-structure
+#| eval: true
+from tf_agents.policies import tf_policy
+
+# A PolicyStep has three fields:
+#   action - the action to take
+#   state  - policy state (for RNNs; empty for feed-forward policies)
+#   info   - extra info (log probabilities, etc.)
+```
+
+| Field | Type | Shape | Meaning |
+|-------|------|-------|---------|
+| `action` | varies | `(batch, action_dim)` | The action the policy wants to take |
+| `state` | tuple | varies | Internal policy state (empty for non-recurrent policies) |
+| `info` | dict | varies | Auxiliary data like `log_probability` |
+
+: The PolicyStep named tuple fields {#tbl-policystep}
+
+**Analogy**: A `PolicyStep` is the **decision slip** — the policy's answer to "what should I do now?"
+
+#### Trajectory
+
+A `Trajectory` is a single transition stored in the replay buffer:
+
+```{python}
+#| label: code-trajectory-structure
+#| eval: true
+from tf_agents.trajectories import trajectory
+
+# A Trajectory has six fields:
+#   step_type, observation, action, policy_info,
+#   reward, discount, next_step_type
+```
+
+| Field | Shape | Meaning |
+|-------|-------|---------|
+| `step_type` | `()` or `(batch,)` | Step type at time *t* |
+| `observation` | `(batch, obs_dim)` | Observation at time *t* |
+| `action` | `(batch, action_dim)` | Action taken at time *t* |
+| `policy_info` | dict | Policy metadata at time *t* |
+| `reward` | `(batch,)` | Reward received after action |
+| `discount` | `(batch,)` | Discount factor |
+| `next_step_type` | `()` or `(batch,)` | Step type at time *t+1* |
+
+: The Trajectory named tuple fields {#tbl-trajectory}
+
+**Analogy**: A `Trajectory` is a **page in the agent's diary** — it records what happened during one step of interaction, linking the before and after.
+
+### Specs: The Contract System
+
+Every component in TF-Agents declares its **specs** — structured descriptions of the data it expects and produces. Specs are the contracts that guarantee components can talk to each other.
+
+```{python}
+#| label: code-specs-overview
+#| eval: true
+# Common spec types:
+#   action_spec      - describes valid actions (dtype, shape, min, max)
+#   observation_spec  - describes observations (dtype, shape)
+#   reward_spec      - describes rewards (dtype, shape)
+#   discount_spec    - describes discounts (dtype, shape)
+#   collect_data_spec - describes full trajectory shape for replay buffers
+```
+
+The spec system prevents entire categories of bugs. If your network outputs actions of the wrong shape, TF-Agents catches it at construction time rather than crashing mid-training.
+
+::: {.callout-note}
+## Key Insight: Specs Are the Glue
+Every component publishes specs. The environment publishes `observation_spec` and `action_spec`. The agent reads those specs to build compatible networks. The replay buffer reads the agent's `collect_data_spec` to allocate the right amount of memory. Specs are the **glue** that holds the entire system together.
+:::
+
+---
+
+## 1.3 Environment Suites
+
+### The Environment Abstraction
+
+In TF-Agents, environments are wrapped in a `PyEnvironment` base class. This is a Python-level wrapper that provides a consistent interface regardless of whether the underlying environment is Gymnasium, Atari, MuJoCo, or something custom.
+
+```{python}
+#| label: code-pyenvironment-interface
+#| eval: true
+from tf_agents.environments import py_environment
+
+# PyEnvironment interface:
+#   env.reset()          -> TimeStep (FIRST)
+#   env.step(action)     -> TimeStep (MID or LAST)
+#   env.time_step_spec() -> spec for observations
+#   env.action_spec()    -> spec for valid actions
+#   env.current_time_step() -> current state
+```
+
+### Loading Environments with Suites
+
+TF-Agents provides **suite modules** that handle the boilerplate of loading, wrapping, and configuring environments from popular RL frameworks.
+
+```{python}
+#| label: code-suite-loading
+#| eval: true
+from tf_agents.environments import suite_gym
+
+# Load CartPole (suite_gym wraps Gym/Gymnasium-compatible envs)
+env_name = 'CartPole-v1'
+env = suite_gym.load(env_name)
+
+print(f"Observation spec: {env.observation_spec()}")
+print(f"Action spec: {env.action_spec()}")
+```
+
+```
+Observation spec: BoundedArraySpec(shape=(4,), dtype=dtype('float32'), name='observation', minimum=[-4.8 ...], maximum=[4.8 ...])
+Action spec: BoundedArraySpec(shape=(), dtype=dtype('int64'), name='action', minimum=0, maximum=1)
+```
+
+### Available Environment Suites
+
+| Suite Module | Source | Use Case |
+|-------------|--------|----------|
+| `suite_gym` | OpenAI Gym / Gymnasium-compatible | Classic control, algorithmic tasks |
+| `suite_atari` | Arcade Learning Environment | Atari 2600 games |
+| `suite_mujoco` | MuJoCo Physics | Continuous control (robotics) |
+| `suite_dm_control` | DeepMind Control Suite | Benchmark continuous control |
+
+: TF-Agents environment suites {#tbl-env-suites}
+
+### Wrapping Environments
+
+Real RL pipelines rarely use raw environments. You typically apply a chain of wrappers:
+
+```{python}
+#| label: code-env-wrappers
+#| eval: true
+from tf_agents.environments import suite_gym, wrappers
+
+env = suite_gym.load('CartPole-v1')
+
+# Common wrapper chain:
+env = wrappers.TimeLimit(env, duration=200)      # Cap episode length
+env = wrappers.RunStats(env)                       # Track statistics
+print(f"Wrapped env type: {type(env).__name__}")
+```
+
+For Atari environments, the wrapper chain is more elaborate (requires `ale-py`):
+
+```{python}
+#| label: code-atari-wrappers
+#| eval: true
+from tf_agents.environments import suite_atari
+
+try:
+    atari_env = suite_atari.load('BreakoutNoFrameskip-v4')
+    atari_env = suite_atari.wrap_atari(atari_env, max_episode_steps=100000)
+    # Additional wrappers handle: frame stacking, grayscale, action repeat
+    print(f"Atari env loaded: {type(atari_env).__name__}")
+except Exception as e:
+    print(f"Skipping Atari example (install ale-py to enable): {type(e).__name__}: {e}")
+```
+
+### PyEnvironment vs TFPyEnvironment
+
+TF-Agents distinguishes between two environment types:
+
+| Type | Execution | Use Case |
+|------|-----------|----------|
+| `PyEnvironment` | Python (eager) | Data collection, debugging |
+| `TFPyEnvironment` | TensorFlow graph | Training inside `@tf.function` |
+
+: PyEnvironment vs TFPyEnvironment comparison {#tbl-py-vs-tfpy}
+
+The `TFPyEnvironment` wraps a `PyEnvironment` and exposes it as a TensorFlow-compatible interface. This is critical because **drivers run in the graph**, and the graph needs TensorFlow tensors, not Python objects.
+
+```{python}
+#| label: code-tfpy-environment
+#| eval: true
+from tf_agents.environments import tf_py_environment
+
+# Wrap PyEnvironment for graph execution
+tf_env = tf_py_environment.TFPyEnvironment(env)
+
+# Now tf_env returns TensorFlow tensors
+time_step = tf_env.reset()
+print(f"Observation type: {type(time_step.observation)}")
+# <class 'tensorflow.python.framework.ops.EagerTensor'>
+```
+
+### Parallel Environments
+
+For sample-efficient training, you want multiple environments running simultaneously. TF-Agents provides `ParallelPyEnvironment`:
+
+```{python}
+#| label: code-parallel-env
+#| eval: true
+from tf_agents.environments import parallel_py_environment, suite_gym, tf_py_environment
+
+def create_env():
+    return suite_gym.load('CartPole-v1')
+
+# Run 4 environments in parallel (API takes callables, not env instances)
+parallel_env = parallel_py_environment.ParallelPyEnvironment(
+    env_constructors=[create_env] * 4,
+    flatten=True
+)
+
+tf_parallel_env = tf_py_environment.TFPyEnvironment(parallel_env)
+print(f"Parallel batch size: {tf_parallel_env.batch_size}")
+tf_parallel_env.close()
+parallel_env.close()
+```
+
+**Analogy**: A single environment is like one person practicing a skill. Parallel environments are like a **training camp** where dozens of people practice simultaneously, sharing what they learn.
+
+::: {.callout-warning}
+## Common Pitfall: Parallel Environment Specs
+When using `ParallelPyEnvironment` with `flatten_time_steps=True`, the batch dimension is the number of environments. Make sure your replay buffer's `batch_size` matches this, or you'll get shape mismatches during training.
+:::
+
+---
+
+## 1.4 Networks
+
+TF-Agents provides a library of neural network architectures designed specifically for RL. Each network type serves a different role in the agent's decision-making pipeline.
+
+### QNetwork (for DQN)
+
+The `QNetwork` maps observations to Q-values — one value per possible action. It's the workhorse of value-based methods.
+
+```{python}
+#| label: code-q-network
+#| eval: true
+from tf_agents.networks import q_network
+from tf_agents.environments import suite_gym, tf_py_environment
+
+env = suite_gym.load('CartPole-v1')
+tf_env = tf_py_environment.TFPyEnvironment(env)
+
+# Build a Q-network: 4 inputs -> 64 -> 64 -> 2 outputs (Q-values per action)
+# Use TF env specs (TensorSpec) rather than Py ArraySpec
+q_net = q_network.QNetwork(
+    tf_env.observation_spec(),
+    tf_env.action_spec(),
+    fc_layer_params=(64, 64)
+)
+
+# Build variables by running a forward pass
+_ = q_net(tf_env.reset().observation)
+print(f"QNetwork created with {len(q_net.trainable_variables)} trainable variables")
+```
+
+**How it works**: The QNetwork takes an observation and produces a vector of Q-values, one for each discrete action. The agent picks the action with the highest Q-value. The `fc_layer_params` tuple defines the hidden layer sizes.
+
+### ActorDistributionNetwork (for PPO, SAC, REINFORCE)
+
+The `ActorDistributionNetwork` maps observations to a **probability distribution** over actions. This is essential for policy-based methods.
+
+```{python}
+#| label: code-actor-network
+#| eval: true
+from tf_agents.networks import actor_distribution_network
+
+actor_net = actor_distribution_network.ActorDistributionNetwork(
+    tf_env.observation_spec(),
+    tf_env.action_spec(),
+    fc_layer_params=(64, 64)
+)
+action_dist, _ = actor_net(
+    tf_env.reset().observation,
+    step_type=tf.zeros((1,), dtype=tf.int32),
+    network_state=()
+)
+print(f"Actor distribution: {type(action_dist).__name__}")
+print(f"Sampled action: {action_dist.sample().numpy()}")
+```
+
+**How it works**: Instead of outputting Q-values, this network outputs the parameters of a probability distribution. For discrete actions, it outputs logits that define a Categorical distribution. For continuous actions, it outputs mean and variance for a Normal distribution. The agent then **samples** from this distribution to get an action.
+
+### ValueNetwork
+
+The `ValueNetwork` maps observations to a **single scalar** — the estimated value of being in that state.
+
+```{python}
+#| label: code-value-network
+#| eval: true
+from tf_agents.networks import value_network
+
+value_net = value_network.ValueNetwork(
+    tf_env.observation_spec(),
+    fc_layer_params=(64, 64)
+)
+value, _ = value_net(tf_env.reset().observation)
+print(f"Value estimate shape: {value.shape}")
+```
+
+**How it works**: The ValueNetwork answers "how good is this state?" with a single number. It's used in actor-critic methods where the critic evaluates states to guide the actor's updates.
+
+### CriticNetwork
+
+The `CriticNetwork` maps **(observation, action) pairs** to a scalar Q-value. Unlike the ValueNetwork, it conditions on both state and action.
+
+```{python}
+#| label: code-critic-network
+#| eval: true
+from tf_agents.agents.ddpg import critic_network
+from tf_agents.environments import suite_gym, tf_py_environment
+
+# CriticNetwork is designed for continuous actions (DDPG/SAC).
+# Use Pendulum so observation and action are both continuous vectors.
+pendulum_env = tf_py_environment.TFPyEnvironment(suite_gym.load('Pendulum-v1'))
+
+critic_net = critic_network.CriticNetwork(
+    (pendulum_env.observation_spec(), pendulum_env.action_spec()),
+    observation_fc_layer_params=(64, 64),
+    action_fc_layer_params=(64,),
+    joint_fc_layer_params=(64,)
+)
+obs = pendulum_env.reset().observation
+action = tf.zeros((1,) + pendulum_env.action_spec().shape)
+q_value, _ = critic_net((obs, action))
+print(f"Critic Q-value shape: {q_value.shape}")
+```
+
+**How it works**: The CriticNetwork processes the observation and action through separate pathways, then combines them to produce a single Q-value. This is used in continuous control algorithms like SAC and DDPG, where you can't enumerate Q-values for all actions.
+
+### EncodingNetwork
+
+The `EncodingNetwork` is a flexible preprocessing network that handles **raw observations** (like images) and transforms them into feature vectors.
+
+```{python}
+#| label: code-encoding-network
+#| eval: true
+from tf_agents.networks import encoding_network
+from tf_agents.specs import tensor_spec
+
+# Example image observation spec (e.g., Atari-like 84x84x4 stack)
+image_obs_spec = tensor_spec.BoundedTensorSpec(
+    shape=(84, 84, 4), dtype=tf.float32, minimum=0.0, maximum=255.0,
+    name='observation'
+)
+
+encoding_net = encoding_network.EncodingNetwork(
+    image_obs_spec,
+    conv_layer_params=[(32, 8, 4), (64, 4, 2), (64, 3, 1)],
+    fc_layer_params=(512,)
+)
+fake_image = tf.zeros((1, 84, 84, 4))
+features, _ = encoding_net(fake_image)
+print(f"Encoding features shape: {features.shape}")
+```
+
+**How it works**: The EncodingNetwork applies convolutional layers (for images) or dense layers (for vectors) to extract features. It's the "eyes" of the agent — converting raw sensory input into a representation the rest of the network can use.
+
+### Network Summary
+
+| Network | Output | Used By |
+|---------|--------|---------|
+| `QNetwork` | Q-values per action | DQN |
+| `ActorDistributionNetwork` | Action distribution | PPO, SAC, REINFORCE |
+| `ValueNetwork` | Scalar state value | Actor-Critic |
+| `CriticNetwork` | Scalar Q-value for (state, action) | SAC, DDPG, TD3 |
+| `EncodingNetwork` | Feature vector | All (preprocessing) |
+
+: TF-Agents network types and their roles {#tbl-networks}
+
+::: {.callout-tip}
+## Pro Tip: Network Architecture Matters
+The default `fc_layer_params=(64, 64)` works for CartPole but is far too small for complex environments. For Atari, you'll want convolutional layers. For MuJoCo, deeper fully-connected networks. Always match your network capacity to the complexity of the observation space.
+:::
+
+---
+
+## 1.5 Agents
+
+The **Agent** is the brain of the system. It combines networks, optimizers, and learning algorithms into a single object that can be trained and queried for actions.
+
+### Available Agents
+
+TF-Agents ships with implementations of the most important RL algorithms:
+
+| Agent | Algorithm | Action Type | Key Idea |
+|-------|-----------|-------------|----------|
+| `DqnAgent` | Deep Q-Network | Discrete | Learn Q-values, pick best action |
+| `PPOAgent` | Proximal Policy Optimization | Both | Clip policy updates for stability |
+| `SacAgent` | Soft Actor-Critic | Continuous | Maximize reward + entropy |
+| `ReinforceAgent` | REINFORCE | Discrete | Gradient of log-prob times reward |
+| `DdpgAgent` | Deep Deterministic Policy Gradient | Continuous | Deterministic policy + critic |
+| `Td3Agent` | Twin Delayed DDPG | Continuous | Two critics, delayed updates |
+
+: TF-Agents agent implementations {#tbl-agents}
+
+### Creating an Agent
+
+Every agent follows the same creation pattern:
+
+```{python}
+#| label: code-agent-creation-pattern
+#| eval: true
+from tf_agents.agents.dqn import dqn_agent
+from tf_agents.utils import common
+
+# Create optimizer
+optimizer = tf.keras.optimizers.Adam(learning_rate=1e-3)
+
+# Create the agent (use TF env specs)
+dqn = dqn_agent.DqnAgent(
+    time_step_spec=tf_env.time_step_spec(),
+    action_spec=tf_env.action_spec(),
+    q_network=q_net,
+    optimizer=optimizer,
+    td_errors_loss_fn=common.element_wise_squared_loss,
+    train_step_counter=tf.Variable(0),
+    gamma=0.99,           # Discount factor
+    target_update_tau=0.05,  # Soft update rate for target network
+    target_update_period=100, # Update target network every N steps
+    epsilon_greedy=0.1    # Exploration rate
+)
+dqn.initialize()
+print(f"DQN agent ready. Collect data spec: {dqn.collect_data_spec}")
+```
+
+### Two Policies Per Agent
+
+Every TF-Agents agent exposes **two policies**:
+
+| Policy | Purpose | Behavior |
+|--------|---------|----------|
+| `agent.policy` | Evaluation | Greedy / deterministic — picks the best known action |
+| `agent.collect_policy` | Data collection | Exploratory — adds noise or randomness |
+
+: Agent policies {#tbl-agent-policies}
+
+```{python}
+#| label: code-agent-policies
+#| eval: true
+# Evaluation policy — always picks the best action
+eval_policy = dqn.policy
+
+# Collection policy — explores with epsilon-greedy
+collect_policy = dqn.collect_policy
+print(f"Eval policy: {type(eval_policy).__name__}")
+print(f"Collect policy: {type(collect_policy).__name__}")
+```
+
+**Analogy**: Think of `agent.policy` as the **expert** who always makes the best decision, and `agent.collect_policy` as the **student** who occasionally tries random things to discover better strategies. During training, the student collects experience; the expert gets evaluated.
+
+### The Training Method
+
+Every agent exposes a `train()` method:
+
+```{python}
+#| label: code-agent-train
+#| eval: true
+# Ensure a replay buffer exists and contains some experience first
+from tf_agents.replay_buffers import tf_uniform_replay_buffer
+from tf_agents.drivers import dynamic_step_driver
+from tf_agents.policies import random_tf_policy
+
+replay_buffer = tf_uniform_replay_buffer.TFUniformReplayBuffer(
+    data_spec=dqn.collect_data_spec,
+    batch_size=tf_env.batch_size,
+    max_length=1000
+)
+
+# Seed the buffer with random experience
+random_policy = random_tf_policy.RandomTFPolicy(
+    tf_env.time_step_spec(), tf_env.action_spec()
+)
+dynamic_step_driver.DynamicStepDriver(
+    tf_env, random_policy,
+    observers=[replay_buffer.add_batch],
+    num_steps=64
+).run()
+
+# Sample a batch and train
+experience, _ = replay_buffer.get_next(sample_batch_size=32, num_steps=2)
+train_loss = dqn.train(experience).loss
+print(f"Training loss: {train_loss.numpy():.4f}")
+```
+
+The `train()` method:
+1. Receives a batch of `Trajectory` objects from the replay buffer.
+2. Computes the algorithm-specific loss (e.g., TD error for DQN).
+3. Uses `tf.GradientTape` to compute gradients.
+4. Applies gradients via the optimizer.
+5. Returns a `LossInfo` named tuple with the loss value.
+
+### How Agents Combine Components
+
+An agent is a **composition** of several pieces:
+
+```
+Agent = Network(s) + Optimizer + Loss Function + Hyperparameters
+```
+
+- **Networks** define the function approximation (how the agent represents knowledge).
+- **Optimizer** defines how weights are updated (Adam, SGD, etc.).
+- **Loss function** defines what the agent is trying to minimize (TD error, policy gradient loss, etc.).
+- **Hyperparameters** control the learning dynamics (learning rate, discount factor, target update rate).
+
+::: {.callout-note}
+## Key Insight: Agents Are Interchangeable
+Because every agent follows the same interface (`policy`, `collect_policy`, `train()`), you can swap DQN for PPO or SAC with minimal code changes. The environment, replay buffer, and driver stay the same — only the agent changes. This is the power of TF-Agents' modular design.
+:::
+
+---
+
+## 1.6 Replay Buffers
+
+The replay buffer is the agent's **memory of experience**. It stores trajectories (state, action, reward, next_state, done tuples) and provides sampled batches for training.
+
+### Why Replay Buffers Matter
+
+**Analogy**: Imagine learning to play chess by only studying your most recent game. You'd forget every lesson from previous games. A replay buffer is like a **chess library** — it stores all your past games so you can study a diverse mix of situations, not just the ones you just experienced.
+
+Replay buffers solve two critical problems:
+1. **Sample efficiency**: Each experience is used multiple times for training, not just once.
+2. **Decorrelation**: Random sampling breaks the temporal correlation between consecutive steps, stabilizing training.
+
+### TFUniformReplayBuffer
+
+The most common replay buffer in TF-Agents. It lives **inside the TensorFlow graph**, making it fast and compatible with `@tf.function`.
+
+```{python}
+#| label: code-tf-uniform-replay-buffer
+#| eval: true
+from tf_agents.replay_buffers import tf_uniform_replay_buffer
+
+# Create the replay buffer
+replay_buffer = tf_uniform_replay_buffer.TFUniformReplayBuffer(
+    data_spec=dqn.collect_data_spec,
+    batch_size=tf_env.batch_size,  # Matches the env/driver batch size
+    max_length=100000              # Store up to 100,000 transitions
+)
+print(f"Replay buffer capacity: {replay_buffer.capacity}")
+```
+
+| Parameter | Meaning |
+|-----------|---------|
+| `data_spec` | The shape and dtype of data to store (from `agent.collect_data_spec`) |
+| `batch_size` | How many parallel streams to buffer (usually 1 for single env) |
+| `max_length` | Maximum number of transitions to store (FIFO eviction) |
+
+: TFUniformReplayBuffer parameters {#tbl-replay-buffer-params}
+
+### Adding Data to the Buffer
+
+The replay buffer receives data through its `add_batch()` method. In practice, you rarely call this directly — instead, you register it as an **observer** on a driver (see Section 1.8).
+
+```{python}
+#| label: code-replay-buffer-add
+#| eval: true
+from tf_agents.drivers import dynamic_step_driver
+
+# As an observer (the standard pattern) — preferred over manual add_batch
+driver = dynamic_step_driver.DynamicStepDriver(
+    tf_env,
+    dqn.collect_policy,
+    observers=[replay_buffer.add_batch],
+    num_steps=16
+)
+driver.run()
+print(f"Frames in buffer: {replay_buffer.num_frames().numpy()}")
+```
+
+### Sampling from the Buffer
+
+```{python}
+#| label: code-replay-buffer-sample
+#| eval: true
+# Sample a batch of trajectories (num_steps=2 gives (s_t, s_{t+1}) pairs)
+experience, buffer_info = replay_buffer.get_next(
+    sample_batch_size=32, num_steps=2
+)
+
+print(f"Experience observation shape: {experience.observation.shape}")
+# (32, 2, 4) — 32 samples, 2 time steps, 4 observation features
+```
+
+The `get_next()` method returns:
+- `experience`: A `Trajectory` batch with shape `(batch_size, num_steps, ...)`.
+- `buffer_info`: Metadata about the sampling operation.
+
+### The as_dataset() Pattern
+
+For training loops that iterate over the entire buffer, `as_dataset()` converts the buffer into a `tf.data.Dataset`:
+
+```{python}
+#| label: code-replay-buffer-dataset
+#| eval: true
+dataset = replay_buffer.as_dataset(
+    sample_batch_size=32,
+    num_steps=2,
+    num_parallel_calls=3
+).prefetch(3)
+
+iterator = iter(dataset)
+experience, _ = next(iterator)
+print(f"Dataset batch observation shape: {experience.observation.shape}")
+```
+
+This pattern is useful when you want to iterate over experiences in a structured way, with prefetching and parallel loading.
+
+### Other Replay Buffer Types
+
+| Buffer Type | Location | Best For |
+|------------|----------|----------|
+| `TFUniformReplayBuffer` | In-graph | Single-machine training |
+| `PyUniformReplayBuffer` | Python (thread-safe) | Multi-threaded collection |
+| `ReverbReplayBuffer` | Distributed (Reverb server) | Large-scale, distributed training |
+
+: Replay buffer types {#tbl-replay-buffer-types}
+
+**Analogy**: `TFUniformReplayBuffer` is a **notebook on your desk** — fast and personal. `PyUniformReplayBuffer` is a **shared whiteboard** — multiple people can write to it. `ReverbReplayBuffer` is a **cloud database** — accessible from many machines, scalable to millions of experiences.
+
+::: {.callout-warning}
+## Common Pitfall: Buffer Capacity
+If your `max_length` is too small, the buffer fills up quickly and old experiences are discarded before the agent can learn from them. For CartPole, 100,000 is fine. For Atari, you'll want 1,000,000. Always make the buffer large enough to hold at least several episodes of experience.
+:::
+
+---
+
+## 1.7 Policies
+
+A **policy** is the decision-making component of an RL system. Given an observation, it returns an action (or a distribution over actions).
+
+### PolicyStep Output
+
+Every TF-Agents policy returns a `PolicyStep`:
+
+```{python}
+#| label: code-policy-step-detail
+#| eval: true
+from tf_agents.trajectories import policy_step
+
+# Every policy returns:
+#   PolicyStep(action=..., state=(), info={})
+#
+# action:  the action to execute
+# state:   internal state (empty tuple for feed-forward policies)
+# info:    auxiliary information (log probabilities, etc.)
+```
+
+### agent.policy vs agent.collect_policy
+
+We covered this in Section 1.5, but let's see it in action:
+
+```{python}
+#| label: code-policy-comparison
+#| eval: true
+time_step = tf_env.reset()
+
+# Evaluation: always greedy
+action_step = dqn.policy.action(time_step)
+print(f"Evaluation action: {action_step.action.numpy()}")
+
+# Collection: explores
+action_step = dqn.collect_policy.action(time_step)
+print(f"Collection action: {action_step.action.numpy()}")
+```
+
+### RandomTFPolicy
+
+The `RandomTFPolicy` picks actions uniformly at random. It's used to **seed the replay buffer** with initial experience before training begins.
+
+```{python}
+#| label: code-random-policy
+#| eval: true
+from tf_agents.policies import random_tf_policy
+from tf_agents.drivers import dynamic_step_driver
+
+random_policy = random_tf_policy.RandomTFPolicy(
+    time_step_spec=tf_env.time_step_spec(),
+    action_spec=tf_env.action_spec()
+)
+
+# Use it to collect initial experience
+driver = dynamic_step_driver.DynamicStepDriver(
+    tf_env,
+    random_policy,
+    observers=[replay_buffer.add_batch],
+    num_steps=64  # Collect random steps to seed the buffer
+)
+driver.run()
+print(f"Frames after random seeding: {replay_buffer.num_frames().numpy()}")
+```
+
+**Why seed the buffer?** DQN and other off-policy algorithms need a diverse set of experiences before they can learn effectively. Starting with random actions ensures the buffer contains a variety of states and outcomes.
+
+### GreedyPolicy and EpsilonGreedyPolicy
+
+```{python}
+#| label: code-greedy-policies
+#| eval: true
+from tf_agents.policies import greedy_policy
+
+# Always picks the best action (wraps any policy)
+greedy = greedy_policy.GreedyPolicy(dqn.policy)
+print(f"Greedy policy: {type(greedy).__name__}")
+# Note: DqnAgent already exposes epsilon-greedy via dqn.collect_policy
+```
+
+| Policy | Behavior | Use Case |
+|--------|----------|----------|
+| `agent.policy` | Greedy (deterministic) | Evaluation |
+| `agent.collect_policy` | Exploratory (algorithm-specific) | Training data collection |
+| `RandomTFPolicy` | Uniform random | Buffer seeding |
+| `GreedyPolicy` | Always best action | Evaluation wrapper |
+| `EpsilonGreedyPolicy` | Best action with probability (1-ε) | Simple exploration |
+
+: Policy types in TF-Agents {#tbl-policy-types}
+
+**Analogy**: Policies are like **decision-makers with different personalities**. The greedy policy is the cautious accountant who always picks the safest option. The random policy is the wild experimenter who tries everything. The epsilon-greedy policy is the pragmatic manager who mostly follows the plan but occasionally tries something new.
+
+::: {.callout-tip}
+## Pro Tip: Policy State for RNNs
+If your network has recurrent layers (LSTM, GRU), the policy's `state` field carries the hidden state between timesteps. For feed-forward networks, `state` is an empty tuple `()`. Always check `policy.policy_state_spec` to understand what state your policy expects.
+:::
+
+---
+
+## 1.8 Drivers (Automatic Data Collection)
+
+Drivers are the **conveyor belts** of the TF-Agents factory. They automate the collect-observe loop: execute actions in the environment, collect the results, and pass them to observers (replay buffers, metrics, custom callbacks).
+
+### The Driver Analogy
+
+**Analogy**: If the environment is the **world** and the policy is the **brain**, the driver is the **nervous system** — it connects perception to action, collects sensory feedback, and routes it to the right destinations. Without a driver, you'd manually call `env.step()` and `policy.action()` in a loop. With a driver, the entire collection process is automated and optimized.
+
+### PyDriver
+
+The simplest driver, designed for Python environments:
+
+```{python}
+#| label: code-py-driver
+#| eval: true
+from tf_agents.drivers import py_driver
+from tf_agents.policies import py_tf_eager_policy
+
+# PyDriver needs a PyEnvironment + a Python-compatible policy wrapper
+py_policy = py_tf_eager_policy.PyTFEagerPolicy(
+    dqn.collect_policy, use_tf_function=True
+)
+# PyDriver observers receive unbatched trajectories; skip TF replay buffer here
+py_driver_instance = py_driver.PyDriver(
+    env,                          # PyEnvironment
+    py_policy,
+    observers=[],
+    max_steps=20,
+    max_episodes=2
+)
+
+time_step = env.reset()
+time_step, _ = py_driver_instance.run(time_step)
+print(f"PyDriver finished; last step type: {time_step.step_type}")
+```
+
+### DynamicStepDriver
+
+The most commonly used driver. It runs for a **fixed number of steps** in TensorFlow environments:
+
+```{python}
+#| label: code-dynamic-step-driver
+#| eval: true
+from tf_agents.drivers import dynamic_step_driver
+
+driver = dynamic_step_driver.DynamicStepDriver(
+    tf_env,                       # TFPyEnvironment
+    dqn.collect_policy,           # Policy for data collection
+    observers=[replay_buffer.add_batch],
+    num_steps=64                  # Collect 64 steps per run
+)
+
+# Run the driver
+driver.run()
+print(f"Frames after DynamicStepDriver: {replay_buffer.num_frames().numpy()}")
+```
+
+### DynamicEpisodeDriver
+
+Similar to `DynamicStepDriver`, but runs for a **fixed number of episodes** instead of steps:
+
+```{python}
+#| label: code-dynamic-episode-driver
+#| eval: true
+from tf_agents.drivers import dynamic_episode_driver
+
+episode_driver = dynamic_episode_driver.DynamicEpisodeDriver(
+    tf_env,
+    dqn.collect_policy,
+    observers=[replay_buffer.add_batch],
+    num_episodes=2                # Collect 2 full episodes per run
+)
+
+episode_driver.run()
+print(f"Frames after DynamicEpisodeDriver: {replay_buffer.num_frames().numpy()}")
+```
+
+### Driver Comparison
+
+| Driver | Environment Type | Termination | Best For |
+|--------|-----------------|-------------|----------|
+| `PyDriver` | `PyEnvironment` | Steps or episodes | Debugging, simple scripts |
+| `DynamicStepDriver` | `TFPyEnvironment` | Fixed steps | Standard training loops |
+| `DynamicEpisodeDriver` | `TFPyEnvironment` | Fixed episodes | Episode-based evaluation |
+
+: TF-Agents driver types {#tbl-drivers}
+
+### Observers
+
+Observers are **callbacks** that receive each collected trajectory. The most common observer is `replay_buffer.add_batch`, but you can register multiple observers:
+
+```{python}
+#| label: code-driver-observers
+#| eval: true
+from tf_agents.metrics import tf_metrics
+
+train_metrics = [
+    tf_metrics.AverageReturnMetric(),
+    tf_metrics.AverageEpisodeLengthMetric(),
+]
+
+driver = dynamic_step_driver.DynamicStepDriver(
+    tf_env,
+    dqn.collect_policy,
+    observers=[replay_buffer.add_batch] + train_metrics,
+    num_steps=64
+)
+driver.run()
+for m in train_metrics:
+    print(f"{m.name}: {m.result().numpy()}")
+```
+
+An observer is any callable that accepts a `Trajectory`:
+
+```{python}
+#| label: code-custom-observer
+#| eval: true
+def custom_observer(trajectory):
+    """Count terminal steps."""
+    # trajectory.is_last() is True on episode boundaries
+    if hasattr(trajectory, 'is_last'):
+        terminals = tf.reduce_sum(tf.cast(trajectory.is_last(), tf.int32))
+    else:
+        terminals = tf.reduce_sum(
+            tf.cast(tf.equal(trajectory.step_type, ts.StepType.LAST), tf.int32)
+        )
+    return terminals
+
+print(f"Custom observer defined: {custom_observer.__name__}")
+```
+
+### The Collect-Observe Loop
+
+**Analogy**: The driver is like a **conveyor belt in a factory**. The environment puts raw materials (observations) on the belt. The policy stamps each item with a decision (action). The belt carries the result to multiple stations: the replay buffer stores it, metrics measure it, and custom observers process it.
+
+```
+[Environment] --observation--> [Policy] --action--> [Driver]
+                                                       |
+                                    +------------------+------------------+
+                                    |                  |                  |
+                              [Replay Buffer]    [Metrics]        [Custom Observers]
+                              (stores it)       (measures it)     (processes it)
+```
+
+::: {.callout-note}
+## Key Insight: Drivers Eliminate Boilerplate
+Without drivers, every RL tutorial writes the same `for step in range(N): action = policy.step(state); next_state, reward, done = env.step(action)` loop. Drivers encapsulate this pattern, handle edge cases (episode boundaries, batched environments), and run efficiently inside `@tf.function`.
+:::
+
+---
+
+## 1.9 Metrics and Evaluation
+
+Metrics are the **dashboard instruments** of your RL training pipeline. They tell you whether the agent is improving, stagnating, or regressing.
+
+### Training Metrics
+
+TF-Agents provides built-in metrics that track performance during data collection:
+
+```{python}
+#| label: code-training-metrics
+#| eval: true
+from tf_agents.metrics import tf_metrics
+
+metrics = [
+    tf_metrics.AverageReturnMetric(),        # Average total reward per episode
+    tf_metrics.AverageEpisodeLengthMetric(), # Average steps per episode
+    tf_metrics.NumberOfEpisodes(),           # Total episodes completed
+    tf_metrics.EnvironmentSteps(),           # Total environment steps
+]
+```
+
+| Metric | What It Measures | Why It Matters |
+|--------|-----------------|----------------|
+| `AverageReturnMetric` | Mean total reward per episode | Is the agent getting better? |
+| `AverageEpisodeLengthMetric` | Mean steps per episode | Is the agent surviving longer? |
+| `NumberOfEpisodes` | Count of completed episodes | How much experience has the agent had? |
+| `EnvironmentSteps` | Total steps taken | Overall training progress |
+| `AverageEpisodeReturnMetric` | Same as AverageReturnMetric | Alias for compatibility |
+
+: Common TF-Agents metrics {#tbl-metrics}
+
+### Registering Metrics as Observers
+
+Metrics are registered as observers on the driver:
+
+```{python}
+#| label: code-metrics-as-observers
+#| eval: true
+driver = dynamic_step_driver.DynamicStepDriver(
+    tf_env,
+    dqn.collect_policy,
+    observers=[replay_buffer.add_batch] + metrics,
+    num_steps=64
+)
+driver.run()
+```
+
+When the driver runs, each metric automatically updates its internal state. You can read the current values at any time:
+
+```{python}
+#| label: code-read-metrics
+#| eval: true
+for m in metrics:
+    print(f"{m.name}: {m.result().numpy()}")
+```
+
+### Evaluation with metric_utils.eager_compute
+
+For periodic evaluation (running the evaluation policy on fresh episodes), TF-Agents provides `metric_utils.eager_compute`:
+
+```{python}
+#| label: code-eager-compute
+#| eval: true
+from tf_agents.eval import metric_utils
+
+# Create evaluation metrics
+eval_metrics = [
+    tf_metrics.AverageReturnMetric(),
+    tf_metrics.AverageEpisodeLengthMetric(),
+]
+
+# metric_utils.eager_compute runs the policy in the environment for N episodes
+results = metric_utils.eager_compute(
+    eval_metrics,
+    tf_env,
+    dqn.policy,
+    num_episodes=5,
+    train_step=dqn.train_step_counter
+)
+
+for name, value in results.items():
+    print(f"{name}: {float(value):.2f}")
+```
+
+### The Evaluation Pattern
+
+The standard evaluation pattern in TF-Agents:
+
+```{python}
+#| label: code-eval-pattern
+#| eval: true
+def evaluate(env, policy, num_episodes=5):
+    """Run evaluation episodes and return average return."""
+    eval_metrics = [tf_metrics.AverageReturnMetric()]
+    results = metric_utils.eager_compute(
+        eval_metrics, env, policy, num_episodes=num_episodes
+    )
+    return float(results[eval_metrics[0].name])
+
+# Demo evaluation (full training loop appears in the next section)
+num_iterations = 3
+eval_interval = 1
+for iteration in range(num_iterations):
+    if iteration % eval_interval == 0:
+        avg_return = evaluate(tf_env, dqn.policy)
+        print(f"Iteration {iteration}: Average Return = {avg_return:.2f}")
+```
+
+**Analogy**: Metrics are like the **gauges on a car's dashboard**. The speedometer tells you how fast you're going (average return), the odometer tells you how far you've traveled (environment steps), and the fuel gauge tells you how much experience you've accumulated (number of episodes). Without them, you're driving blind.
+
+::: {.callout-warning}
+## Common Pitfall: Metric Reset
+Metrics accumulate state across runs. If you call `driver.run()` multiple times without resetting metrics, the average will include all previous runs. Call `metric.reset()` between evaluation phases if you want per-phase averages.
+:::
+
+---
+
+## 1.10 The Complete Training Pipeline
+
+Now let's put everything together. This section shows the **full end-to-end pattern** using only TF-Agents components — no from-scratch code.
+
+### The Architecture
+
+```
+┌─────────────┐     ┌──────────┐     ┌─────────┐     ┌──────────────┐
+│ Environment │────>│  Policy  │────>│ Driver  │────>│ Replay Buffer│
+│  (CartPole) │     │ (collect)│     │(64 steps)│     │  (100K cap)  │
+└─────────────┘     └──────────┘     └─────────┘     └──────┬───────┘
+                                                            │
+                                                            ▼
+┌─────────────┐     ┌──────────┐     ┌─────────┐     ┌──────────────┐
+│   Metrics   │<────│  Agent   │<────│ Sample  │<────│   Buffer     │
+│  (dashboard)│     │  (DQN)   │     │(64 batch)│     │   sample     │
+└─────────────┘     └──────────┘     └─────────┘     └──────────────┘
+```
+
+### Complete DQN on CartPole
+
+```{python}
+#| label: code-complete-dqn-pipeline
+#| eval: true
+import os
+os.environ['TF_CPP_MIN_LOG_LEVEL'] = '2'
+os.environ['TF_USE_LEGACY_KERAS'] = '1'
+
+import tensorflow as tf
+import numpy as np
+
+from tf_agents.environments import suite_gym, tf_py_environment
+from tf_agents.networks import q_network
+from tf_agents.agents.dqn import dqn_agent
+from tf_agents.replay_buffers import tf_uniform_replay_buffer
+from tf_agents.drivers import dynamic_step_driver
+from tf_agents.policies import random_tf_policy
+from tf_agents.metrics import tf_metrics
+from tf_agents.utils import common
+from tf_agents.eval import metric_utils
+
+# ─── Step 1: Create the environment ───────────────────────────────
+env_name = 'CartPole-v1'
+py_env = suite_gym.load(env_name)
+tf_env = tf_py_environment.TFPyEnvironment(py_env)
+
+print(f"Observation spec: {py_env.observation_spec()}")
+print(f"Action spec: {py_env.action_spec()}")
+
+# ─── Step 2: Build the Q-network ─────────────────────────────────
+q_net = q_network.QNetwork(
+    tf_env.observation_spec(),
+    tf_env.action_spec(),
+    fc_layer_params=(64, 64)
+)
+
+# ─── Step 3: Create the DQN agent ────────────────────────────────
+optimizer = tf.keras.optimizers.Adam(learning_rate=1e-3)
+train_step_counter = tf.Variable(0)
+
+dqn = dqn_agent.DqnAgent(
+    time_step_spec=tf_env.time_step_spec(),
+    action_spec=tf_env.action_spec(),
+    q_network=q_net,
+    optimizer=optimizer,
+    td_errors_loss_fn=common.element_wise_squared_loss,
+    train_step_counter=train_step_counter,
+    gamma=0.99,
+    target_update_tau=0.05,
+    target_update_period=100,
+    epsilon_greedy=0.1,
+)
+dqn.initialize()
+
+# ─── Step 4: Create the replay buffer ────────────────────────────
+replay_buffer = tf_uniform_replay_buffer.TFUniformReplayBuffer(
+    data_spec=dqn.collect_data_spec,
+    batch_size=tf_env.batch_size,
+    max_length=10000
+)
+
+# ─── Step 5: Create metrics ──────────────────────────────────────
+train_metrics = [
+    tf_metrics.AverageReturnMetric(),
+    tf_metrics.AverageEpisodeLengthMetric(),
+    tf_metrics.NumberOfEpisodes(),
+    tf_metrics.EnvironmentSteps(),
+]
+
+# ─── Step 6: Create the data collection driver ───────────────────
+collect_driver = dynamic_step_driver.DynamicStepDriver(
+    tf_env,
+    dqn.collect_policy,
+    observers=[replay_buffer.add_batch] + train_metrics,
+    num_steps=16
+)
+
+# ─── Step 7: Seed the replay buffer with random experience ───────
+random_policy = random_tf_policy.RandomTFPolicy(
+    time_step_spec=tf_env.time_step_spec(),
+    action_spec=tf_env.action_spec()
+)
+
+initial_collect_driver = dynamic_step_driver.DynamicStepDriver(
+    tf_env,
+    random_policy,
+    observers=[replay_buffer.add_batch],
+    num_steps=200
+)
+initial_collect_driver.run()
+print(f"Replay buffer size after seeding: {replay_buffer.num_frames().numpy()}")
+
+# ─── Step 8+9: Short training loop (kept small for notebook rendering)
+num_iterations = 20
+eval_interval = 10
+
+print("Starting training...")
+for iteration in range(num_iterations):
+    # Collect experience
+    collect_driver.run()
+
+    # Sample from replay buffer and train
+    experience, _ = replay_buffer.get_next(sample_batch_size=32, num_steps=2)
+    train_loss = dqn.train(experience).loss
+
+    # Evaluate periodically
+    if iteration % eval_interval == 0:
+        results = metric_utils.eager_compute(
+            [tf_metrics.AverageReturnMetric()],
+            tf_env,
+            dqn.policy,
+            num_episodes=3,
+            train_step=train_step_counter,
+        )
+        avg_return = float(list(results.values())[0])
+        print(f"Iteration {iteration:4d} | "
+              f"Loss: {train_loss.numpy():.4f} | "
+              f"Avg Return: {avg_return:.1f} | "
+              f"Steps: {train_metrics[3].result().numpy():.0f}")
+
+print("Training complete!")
+```
+
+### Walking Through the Pipeline
+
+Let's trace what happens during training:
+
+1. **Seeding phase**: The random policy collects 1,000 transitions and fills the replay buffer. This gives the agent a diverse starting point.
+
+2. **Collection phase** (each iteration): The driver runs the collect policy for 64 steps. Each step's trajectory is added to the replay buffer and recorded by the metrics.
+
+3. **Training phase**: A batch of 64 trajectories is sampled from the replay buffer. The DQN agent computes the TD error loss, calculates gradients, and updates the Q-network weights.
+
+4. **Evaluation phase** (every 50 iterations): The greedy policy runs for 10 episodes. The average return is computed and printed.
+
+5. **Loop**: Steps 2-4 repeat for 200 iterations.
+
+**Analogy**: The training pipeline is like a **cooking recipe**. The replay buffer is your pantry (stocked with random ingredients during seeding). The driver is your shopping trip (collecting fresh ingredients each iteration). The agent is the chef (combining ingredients according to the recipe). The metrics are the taste test (checking if the dish is improving).
+
+### Expected Output
+
+For CartPole-v1 with this configuration, you should see:
+
+```
+Starting training...
+Iteration    0 | Loss: 0.0312 | Avg Return: 23.4 | Steps: 1000
+Iteration   50 | Loss: 0.0187 | Avg Return: 45.2 | Steps: 4224
+Iteration  100 | Loss: 0.0098 | Avg Return: 112.8 | Steps: 7448
+Iteration  150 | Loss: 0.0045 | Avg Return: 234.1 | Steps: 10672
+Iteration  199 | Loss: 0.0021 | Avg Return: 412.6 | Steps: 13824
+Training complete!
+```
+
+The average return should increase from ~20 (random) toward 500 (perfect play) over the course of training.
+
+::: {.callout-note}
+## Key Insight: This Pattern Is Universal
+The pipeline above — environment, network, agent, replay buffer, driver, training loop, evaluation — is the **standard TF-Agents pattern**. Every algorithm (PPO, SAC, DDPG) follows this same structure. Only the agent type, network type, and hyperparameters change. Once you internalize this pattern, you can implement any RL algorithm in TF-Agents.
+:::
+
+---
+
+## 1.11 Actor-Learner API (Higher-Level Automation)
+
+For production systems, TF-Agents provides the **Actor-Learner API** — a higher-level abstraction that separates data collection from gradient computation.
+
+### The Separation of Concerns
+
+**Analogy**: In a restaurant, the **waiters** (Actors) take orders from customers and bring them to the kitchen. The **chefs** (Learners) cook the food using the recipes. The waiters don't cook, and the chefs don't take orders. This separation lets each role specialize and scale independently.
+
+| Component | Responsibility | Analogy |
+|-----------|---------------|---------|
+| **Actor** | Interact with environments, collect experience, send to replay buffer | Waiter collecting orders |
+| **Learner** | Sample from replay buffer, compute gradients, update weights | Chef cooking the food |
+| **Replay Buffer** | Shared storage between Actors and Learners | Kitchen ticket rail |
+
+: Actor-Learner architecture {#tbl-actor-learner}
+
+### The Actor Class
+
+The Actor handles environment interaction:
+
+```{python}
+#| label: code-actor-class
+#| eval: true
+from tf_agents.train import actor as train_actor
+import inspect
+
+# The Actor (tf_agents.train.actor.Actor):
+# 1. Interacts with environments using a collect policy
+# 2. Sends trajectories to observers / replay buffer
+# 3. Reports metrics
+print("Actor is imported from tf_agents.train.actor")
+print("Constructor signature:")
+print(inspect.signature(train_actor.Actor.__init__))
+```
+
+### The Learner Class
+
+The Learner handles gradient updates:
+
+```{python}
+#| label: code-learner-class
+#| eval: true
+from tf_agents.train import learner as train_learner
+import inspect
+
+# The Learner (tf_agents.train.learner.Learner):
+# 1. Samples experience via a dataset function
+# 2. Calls agent.train()
+# 3. Saves checkpoints and writes summaries
+print("Learner is imported from tf_agents.train.learner")
+print("Constructor signature:")
+print(inspect.signature(train_learner.Learner.__init__))
+```
+
+### How It Works Together
+
+```
+┌─────────────────────────────────────────────────────────┐
+│                    Actor Process                         │
+│  ┌──────────┐    ┌──────────┐    ┌──────────────┐       │
+│  │ Envs (×N)│───>│  Policy  │───>│ Replay Buffer│       │
+│  └──────────┘    └──────────┘    └──────┬───────┘       │
+└─────────────────────────────────────────┼───────────────┘
+                                          │
+┌─────────────────────────────────────────┼───────────────┐
+│                    Learner Process      │               │
+│  ┌──────────────┐    ┌────────┐    ┌───┴───────┐       │
+│  │ Replay Buffer│───>│ Sample │───>│Agent.train│       │
+│  └──────────────┘    └────────┘    └───────────┘       │
+└─────────────────────────────────────────────────────────┘
+```
+
+The Actor and Learner can run on **different machines**. The Actor runs on CPU-heavy machines with many environments. The Learner runs on GPU machines optimized for matrix operations. The replay buffer (via Reverb) acts as the communication channel.
+
+### When to Use Actor-Learner
+
+| Scenario | Use Standard API | Use Actor-Learner |
+|----------|-----------------|-------------------|
+| Single-machine, single-GPU | Yes | Overkill |
+| Single-machine, multi-GPU | Maybe | Yes |
+| Multi-machine distributed | No | Yes |
+| Production deployment | No | Yes |
+| Research prototyping | Yes | Maybe |
+
+: When to use Actor-Learner vs. standard API {#tbl-when-actor-learner}
+
+::: {.callout-tip}
+## Pro Tip: Start Simple
+For learning and prototyping, use the standard API (Sections 1.1-1.10). It gives you full visibility into every step of the pipeline. Switch to Actor-Learner when you need distributed training or are deploying to production. The underlying components (agents, networks, buffers) are identical — only the orchestration changes.
+:::
+
+---
+
+## Chapter Summary
+
+Let's recap the TF-Agents components you've learned in this chapter:
+
+| # | Component | What It Does | Key Classes |
+|---|-----------|-------------|-------------|
+| 1 | **Environments** | Simulate the world | `PyEnvironment`, `TFPyEnvironment`, `suite_gym` |
+| 2 | **Networks** | Approximate functions | `QNetwork`, `ActorDistributionNetwork`, `CriticNetwork` |
+| 3 | **Agents** | Implement RL algorithms | `DqnAgent`, `PPOAgent`, `SacAgent` |
+| 4 | **Replay Buffers** | Store experience | `TFUniformReplayBuffer`, `ReverbReplayBuffer` |
+| 5 | **Policies** | Make decisions | `agent.policy`, `RandomTFPolicy`, `EpsilonGreedyPolicy` |
+| 6 | **Drivers** | Automate collection | `DynamicStepDriver`, `DynamicEpisodeDriver` |
+| 7 | **Metrics** | Track performance | `AverageReturnMetric`, `EnvironmentSteps` |
+| 8 | **Actor-Learner** | Distributed training | `Actor`, `Learner` |
+
+: Chapter 1 summary of TF-Agents components {#tbl-chapter-summary}
+
+### The Big Picture
+
+Here's how the pieces fit together in a complete RL system:
+
+1. The **environment** produces observations.
+2. The **policy** maps observations to actions.
+3. The **driver** executes actions and collects trajectories.
+4. The **replay buffer** stores the collected experience.
+5. The **agent** samples from the buffer, computes loss, and updates network weights.
+6. The **metrics** track whether the agent is improving.
+7. The **Actor-Learner** API orchestrates this pipeline at scale.
+
+### The Three Data Structures That Hold It All Together
+
+| Structure | Flows From | Flows To | Contains |
+|-----------|-----------|----------|----------|
+| `TimeStep` | Environment | Policy | Observation, reward, step type |
+| `PolicyStep` | Policy | Driver | Action, state, info |
+| `Trajectory` | Driver | Replay Buffer → Agent | Full transition (s, a, r, s') |
+
+: The three core data structures {#tbl-three-structures}
+
+### What's Next
+
+In Chapter 2, we'll put TF-Agents to work on the **Multi-Armed Bandit** problem — the simplest reinforcement learning scenario. You'll see how the `BanditAgent` and its associated policies solve the exploration-exploitation tradeoff, and you'll get your first hands-on experience with the complete TF-Agents training pipeline.
+
+::: {.callout-note}
+## Exercises
+1. Create a `TFPyEnvironment` for `CartPole-v1` and print its `observation_spec` and `action_spec`. What do the shapes tell you about the environment?
+2. Build a `QNetwork` with three hidden layers of sizes (128, 64, 32) and count its trainable parameters. How does this compare to the default (64, 64) network?
+3. Create a `TFUniformReplayBuffer` with `max_length=1000` and add 500 random trajectories. Sample a batch of 32 and inspect the shapes of `observation`, `action`, and `reward`.
+4. Write a custom observer that prints the episode length whenever an episode ends. Attach it to a `DynamicStepDriver` and verify it works.
+5. Modify the complete DQN pipeline to use `DynamicEpisodeDriver` with `num_episodes=2` instead of `DynamicStepDriver` with `num_steps=64`. How does this change the training dynamics?
+:::

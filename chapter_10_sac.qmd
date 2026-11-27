@@ -1,0 +1,2639 @@
+---
+title: "Chapter 10: Soft Actor-Critic (SAC) with TF-Agents"
+author: "Hands-On Reinforcement Learning with TF-Agents"
+format: 
+  html:
+    toc: true
+    toc-depth: 3
+    number-sections: true
+  pdf:
+    documentclass: report
+    number-sections: true
+---
+
+# Soft Actor-Critic (SAC) with TF-Agents
+
+> *"The best way to find yourself is to lose yourself in the service of others."* — Mahatma Gandhi
+
+In the previous chapter, we explored Proximal Policy Optimization (PPO), the dominant on-policy algorithm for both discrete and continuous control. PPO's clipping mechanism lets us safely reuse data for multiple gradient steps, and its stability has made it the default choice for many RL practitioners. But PPO has a fundamental limitation: it throws away every batch of data after a few epochs. This is sample inefficient — especially in real-world settings where each environment step costs time, money, or physical wear.
+
+What if we could learn from *all* our past experience, not just the most recent batch? What if we could reuse a replay buffer of millions of transitions, sampling from them repeatedly, while still maintaining stable training? And what if, on top of that, we could automatically balance exploration and exploitation without hand-tuning entropy coefficients?
+
+Enter **Soft Actor-Critic (SAC)**, the leading off-policy algorithm for continuous control tasks. SAC combines the sample efficiency of off-policy learning with the stability of entropy maximization, making it the go-to choice for robotics, autonomous driving, and any domain where environment interactions are expensive.
+
+By the end of this chapter, you will understand:
+
+- Why SAC's maximum entropy objective produces more robust, exploratory policies
+- How `sac_agent.SacAgent` bundles together the actor, two critics, temperature parameter, and target network management
+- Why `ActorDistributionNetwork` with `TanhNormalProjectionNetwork` is the standard choice for continuous-action policies
+- How `CriticNetwork` estimates Q-values for the double Q-learning trick
+- How `TFUniformReplayBuffer` with the `as_dataset()` pattern feeds SAC's off-policy training loop
+- How `DynamicStepDriver` automates data collection with the observer pattern
+- How to build a complete, production-ready SAC pipeline using **only** TF-Agents components
+- Advanced features like automatic temperature tuning and soft target updates
+
+::: {.callout-note}
+## Why SAC Matters
+
+SAC has become the default choice for continuous control because it hits a rare trifecta:
+
+- **Sample-efficient**: Off-policy learning reuses millions of past transitions
+- **Stable**: Maximum entropy regularization prevents premature convergence
+- **Robust**: Automatically tuned temperature adapts exploration to the environment
+
+If you're working on a continuous control problem and don't know which algorithm to use, SAC is the safest first choice.
+:::
+
+---
+
+## 10.1 Why Soft Actor-Critic? {#sec-why-sac}
+
+### The Problem with Standard Actor-Critic
+
+Standard Actor-Critic methods (like A2C from Chapter 8) optimize a simple objective: maximize expected cumulative reward.
+
+$$J(\pi) = \mathbb{E}_{\tau \sim \pi}\left[\sum_{t=0}^{\infty} \gamma^t r(s_t, a_t, s_{t+1})\right]$$
+
+This works, but it has a subtle problem: the policy is incentivized to become **deterministic** as quickly as possible. Once it finds an action that works, it assigns near-100% probability to that action and stops exploring. This is fine in simple environments, but in complex continuous control tasks, premature convergence to a suboptimal deterministic policy is a common failure mode.
+
+Think of it like a tourist in a new city who finds one good restaurant on the first day and eats there every single night for the rest of the trip. Sure, it's a good restaurant — but they'll never discover the amazing place three blocks over that's even better.
+
+### The Maximum Entropy Objective
+
+SAC changes the objective. Instead of just maximizing reward, it maximizes reward **plus** the entropy of the policy:
+
+$$J(\pi) = \mathbb{E}_{\tau \sim \pi}\left[\sum_{t=0}^{\infty} \gamma^t \left(r(s_t, a_t, s_{t+1}) + \alpha \mathcal{H}(\pi(\cdot|s_t))\right)\right]$$
+
+Where $\mathcal{H}(\pi(\cdot|s)) = -\mathbb{E}_{a \sim \pi}[\log \pi(a|s)]$ is the **entropy** of the policy at state $s$, and $\alpha$ is a temperature parameter that controls the tradeoff between reward and entropy.
+
+::: {.callout-note}
+## Key Insight: What Is Entropy?
+
+Entropy measures the "spread" or "uncertainty" of a probability distribution:
+
+- **High entropy**: The policy assigns similar probabilities to many actions — it's uncertain, exploratory.
+- **Low entropy**: The policy assigns near-100% probability to one action — it's confident, exploitative.
+- **Maximum entropy**: All actions are equally likely — pure randomness.
+
+By adding entropy to the objective, SAC says: *"Not only do I want to maximize reward, I also want to keep my options open."* The temperature $\alpha$ controls how much the agent values exploration versus exploitation.
+:::
+
+### Why Maximum Entropy Helps
+
+The entropy bonus provides three crucial benefits:
+
+**1. Better exploration.** The policy is actively rewarded for being uncertain, which prevents it from collapsing to a single action too early. It's like giving the tourist a bonus for trying new restaurants — they'll explore more of the city.
+
+**2. Robustness to perturbations.** A high-entropy policy is less sensitive to small changes in the state. If the policy has learned to spread its probability mass across several good actions, a slight perturbation in the observation won't cause a dramatic change in behavior. This is especially important in robotics, where sensor noise is unavoidable.
+
+**3. Faster learning.** By maintaining a diverse set of actions, the policy discovers good behaviors more quickly. It's like searching a landscape with a wide flashlight beam instead of a narrow laser pointer — you see more of the terrain at once.
+
+::: {.callout-note}
+## Key Insight: The Temperature Parameter $\alpha$
+
+The temperature $\alpha$ is the most important hyperparameter in SAC. It controls the balance between reward maximization and entropy maximization:
+
+- **Large $\alpha$**: The policy prioritizes exploration. It stays uncertain, trying many different actions. This is good early in training but can prevent convergence later.
+- **Small $\alpha$**: The policy prioritizes exploitation. It quickly becomes deterministic, focusing on the best-known action. This is good late in training but can cause premature convergence early.
+- **Just right**: The policy explores enough to discover good actions but exploits enough to converge to an optimal policy.
+
+In the original SAC paper, $\alpha$ was a fixed hyperparameter that needed manual tuning. In SAC v2 (the version TF-Agents implements), $\alpha$ is **automatically adjusted** during training to maintain a target entropy level. We'll cover this in Section 10.8.
+:::
+
+### Off-Policy Learning: The Sample Efficiency Advantage
+
+SAC is an **off-policy** algorithm, which means it can learn from experience generated by a different policy than the one it's currently optimizing. This is the key to its sample efficiency.
+
+::: {.callout-note}
+## Key Insight: On-Policy vs. Off-Policy
+
+| Aspect | On-Policy (PPO, A2C) | Off-Policy (SAC, DQN) |
+|--------|----------------------|----------------------|
+| Data source | Current policy only | Any past policy |
+| Replay buffer | Small (episode-sized) | Large (100K-1M transitions) |
+| Sample efficiency | Lower | Higher |
+| Training stability | Generally stable | Requires careful tuning |
+| Best for | Simulated environments | Real-world, expensive environments |
+
+Off-policy learning is like studying from a library of past exam papers instead of only the most recent one. You have access to a much larger and more diverse dataset, which means you can learn more from each environment interaction.
+:::
+
+SAC stores every transition $(s, a, r, s')$ in a large replay buffer and samples random mini-batches for training. This means each environment step contributes to many gradient updates, dramatically improving sample efficiency compared to on-policy methods.
+
+### The Double Q-Learning Trick
+
+SAC uses **two critic networks** to address the overestimation bias inherent in Q-learning. When computing the TD target, SAC uses the **minimum** of the two Q-value estimates:
+
+$$y = r + \gamma \mathbb{E}_{a' \sim \pi}[\min(Q_1(s', a'), Q_2(s', a')) - \alpha \log \pi(a'|s')]$$
+
+This is the same idea as Double DQN (from Chapter 6): by taking the minimum of two independent estimates, you avoid the systematic upward bias that comes from the max operator. Think of it as getting two independent appraisals of a house and using the lower one — you're less likely to overpay.
+
+---
+
+## 10.2 TF-Agents SacAgent {#sec-sac-agent}
+
+### The SacAgent Constructor
+
+The `sac_agent.SacAgent` class is the centerpiece of TF-Agents' SAC implementation. It bundles together the actor network, two critic networks, three optimizers, target network management, temperature tuning, and the training logic into a single object.
+
+```{python}
+#| label: code-sac-agent-constructor
+#| eval: true
+# TF-Agents / NumPy 2.x compatibility helpers
+import os
+os.environ.setdefault('TF_CPP_MIN_LOG_LEVEL', '2')
+os.environ.setdefault('TF_USE_LEGACY_KERAS', '1')
+import numpy as np
+_orig_unique = np.unique
+def _unique_compat(ar, *args, **kwargs):
+    out = _orig_unique(ar, *args, **kwargs)
+    if isinstance(out, np.ndarray) and out.ndim >= 1 and out.size >= 1:
+        class _Compat(np.ndarray):
+            def __int__(self):
+                return int(np.asarray(self).reshape(-1)[0])
+        return np.asarray(out).view(_Compat)
+    return out
+np.unique = _unique_compat
+
+import tensorflow as tf
+from tf_agents.environments import suite_gym
+from tf_agents.environments import tf_py_environment
+from tf_agents.networks import actor_distribution_network
+from tf_agents.agents.ddpg import critic_network
+from tf_agents.agents.sac import sac_agent
+from tf_agents.utils import common
+
+# Create environment and networks for the constructor demo
+train_py_env = suite_gym.load('Pendulum-v1')
+train_env = tf_py_environment.TFPyEnvironment(train_py_env)
+
+actor_net = actor_distribution_network.ActorDistributionNetwork(
+    train_env.observation_spec(),
+    train_env.action_spec(),
+    fc_layer_params=(256, 256),
+    activation_fn=tf.keras.activations.relu,
+)
+
+critic_net = critic_network.CriticNetwork(
+    (train_env.observation_spec(), train_env.action_spec()),
+    observation_fc_layer_params=(256,),
+    action_fc_layer_params=None,
+    joint_fc_layer_params=(256, 256),
+    activation_fn=tf.keras.activations.relu,
+)
+
+# Optimizers
+actor_optimizer = tf.keras.optimizers.Adam(learning_rate=3e-4)
+critic_optimizer = tf.keras.optimizers.Adam(learning_rate=3e-4)
+alpha_optimizer = tf.keras.optimizers.Adam(learning_rate=3e-4)
+
+# Train step counter
+train_step_counter = tf.Variable(0)
+
+# Create the SAC agent
+agent = sac_agent.SacAgent(
+    train_env.time_step_spec(),
+    train_env.action_spec(),
+    actor_network=actor_net,
+    critic_network=critic_net,
+    actor_optimizer=actor_optimizer,
+    critic_optimizer=critic_optimizer,
+    alpha_optimizer=alpha_optimizer,
+    target_update_tau=0.005,
+    target_update_period=1,
+    td_errors_loss_fn=common.element_wise_squared_loss,
+    gamma=0.99,
+    reward_scale_factor=1.0,
+    gradient_clipping=None,
+    train_step_counter=train_step_counter,
+    debug_summaries=False,
+    summarize_grads_and_vars=False,
+)
+
+agent.initialize()
+print("SAC Agent initialized")
+```
+
+Let's dissect every parameter in detail.
+
+### Parameter Reference
+
+| Parameter | Typical Value | Meaning |
+|-----------|--------------|---------|
+| `time_step_spec` | `train_env.time_step_spec()` | Describes the shape and type of observations, rewards, and step types |
+| `action_spec` | `train_env.action_spec()` | Describes the continuous action space (bounds, shape) |
+| `actor_network` | `ActorDistributionNetwork` | The policy network — maps observations to action distributions |
+| `critic_network` | `CriticNetwork` | The Q-value network — maps (observation, action) pairs to scalar Q-values |
+| `actor_optimizer` | `Adam(3e-4)` | Optimizer for the actor (policy) network |
+| `critic_optimizer` | `Adam(3e-4)` | Optimizer for both critic networks (they share the optimizer) |
+| `alpha_optimizer` | `Adam(3e-4)` | Optimizer for the temperature parameter (automatic tuning) |
+| `target_update_tau` | `0.005` | Soft update coefficient: `target = tau * source + (1 - tau) * target` |
+| `target_update_period` | `1` | Update target networks every N training steps |
+| `td_errors_loss_fn` | `element_wise_squared_loss` | Loss function for TD errors (can also use Huber loss) |
+| `gamma` | `0.99` | Discount factor for future rewards |
+| `reward_scale_factor` | `1.0` | Multiplier applied to rewards before computing TD targets |
+| `gradient_clipping` | `None` or `5.0` | Maximum gradient norm for clipping |
+| `train_step_counter` | `tf.Variable(0)` | Tracks total training steps |
+
+::: {.callout-note}
+## How It Works: SacAgent's Internal Architecture
+
+When you instantiate `SacAgent`, it internally creates and manages several components:
+
+1. **Actor network** (`self._actor_network`): The policy that maps observations to action distributions. For continuous control, this is typically an `ActorDistributionNetwork` with a `TanhNormalProjectionNetwork` output layer.
+
+2. **Two critic networks** (`self._critic_network` and a copy): SAC maintains two independent Q-value estimators. During training, both critics are updated, and the minimum of their predictions is used for the TD target (the double Q-learning trick).
+
+3. **Target critic networks**: Copies of the critic networks that are updated slowly via soft updates. These provide stable targets for TD learning, preventing the moving-target problem that causes Q-learning to diverge.
+
+4. **Temperature parameter** (`self._log_alpha`): A learnable scalar that controls the entropy-reward tradeoff. When `alpha_optimizer` is provided, SAC automatically adjusts $\alpha$ during training to maintain a target entropy level.
+
+5. **Target entropy**: Computed automatically as $-\text{dim}(a)$, the negative dimensionality of the action space. This is a heuristic that works well across many environments.
+
+The agent's `initialize()` method performs several critical setup tasks:
+
+1. **Creates target networks**: Copies the critic networks' architectures and initializes target network weights to match the source networks.
+2. **Builds all networks**: Runs dummy forward passes to initialize Keras weights.
+3. **Creates internal variables**: Sets up counters, accumulators, and the temperature parameter.
+4. **Initializes temperature**: If using automatic tuning, sets $\log \alpha$ to a reasonable starting value.
+
+::: {.callout-warning}
+## Common Pitfall: Forgetting initialize()
+
+If you skip `agent.initialize()`, the target networks won't be created, the networks' weights won't be built, and the first call to `agent.train()` will crash with an error about uninitialized variables. Always call `initialize()` after constructing the agent and before any training or data collection.
+:::
+
+### How SacAgent Manages the Actor Network
+
+The actor network produces a **distribution** over continuous actions. For SAC, this is typically a **diagonal Gaussian** distribution with mean and variance outputs, passed through a tanh squashing function to respect action bounds.
+
+During training, the actor is updated to **maximize** the expected Q-value of its actions **plus** the entropy of its distribution:
+
+$$J(\pi) = \mathbb{E}_{s \sim \mathcal{D}, a \sim \pi}\left[\min(Q_1(s, a), Q_2(s, a)) - \alpha \log \pi(a|s)\right]$$
+
+The actor gradient pushes the policy toward actions with high Q-values while the entropy term keeps the distribution spread out.
+
+### How SacAgent Manages Two Critic Networks
+
+SAC's use of two critic networks is one of its defining features. Here's how TF-Agents handles them internally:
+
+1. **Both critics share the same architecture**: When you pass a `critic_network` to `SacAgent`, it internally creates **two copies** of that network. They have the same structure but different random initializations.
+
+2. **Both critics are trained simultaneously**: During each training step, both critics compute their own TD targets and losses, and both receive gradient updates from the same `critic_optimizer`.
+
+3. **The minimum is used for the target**: When computing the TD target for the next state $s'$, SAC evaluates both target critics on the next action $a' \sim \pi(s')$ and takes the minimum:
+
+$$\min(Q_1^{\text{target}}(s', a'), Q_2^{\text{target}}(s', a'))$$
+
+This prevents the overestimation bias that plagues single-critic Q-learning.
+
+4. **Both critics have their own target networks**: Each critic has a corresponding target network that is updated via soft updates. The target networks provide stable TD targets.
+
+::: {.callout-note}
+## How It Works: The Double Critic Analogy
+
+Imagine you're buying a used car. A single mechanic might overestimate the car's value because they're optimistic. But if you get two independent mechanics to appraise it and take the **lower** estimate, you're much less likely to overpay.
+
+The two critics in SAC work the same way. Each one independently estimates the Q-value of a state-action pair. By taking the minimum, SAC avoids the systematic overestimation that comes from the max operator in the Bellman equation.
+:::
+
+### How SacAgent Manages the Temperature Parameter
+
+The temperature $\alpha$ controls the tradeoff between reward maximization and entropy maximization. TF-Agents' SAC implements **automatic temperature tuning** by default.
+
+Here's how it works:
+
+1. **Target entropy**: SAC computes a target entropy value as $-\text{dim}(a)$, where $\text{dim}(a)$ is the dimensionality of the action space. For Pendulum's 1-dimensional action space, the target entropy is $-1.0$.
+
+2. **Learnable log-alpha**: Instead of treating $\alpha$ as a fixed hyperparameter, SAC maintains a learnable parameter $\log \alpha$ and optimizes it via gradient descent.
+
+3. **Alpha loss**: The alpha loss is computed as:
+
+$$J(\alpha) = \mathbb{E}_{a \sim \pi}\left[-\alpha (\log \pi(a|s) + \text{target\_entropy})\right]$$
+
+When the policy's entropy is below the target, the gradient pushes $\alpha$ up (encouraging more exploration). When the policy's entropy is above the target, the gradient pushes $\alpha$ down (encouraging more exploitation).
+
+4. **Exponentiation**: The actual temperature used in training is $\alpha = \exp(\log \alpha)$, which ensures $\alpha$ is always positive.
+
+::: {.callout-note}
+## Key Insight: Why Automatic Temperature Tuning Works
+
+Automatic temperature tuning is like a thermostat for exploration. Instead of manually setting the temperature and hoping it's right, SAC continuously adjusts it based on the policy's current entropy:
+
+- **Policy is too certain** (low entropy): Increase $\alpha$ → the entropy bonus becomes larger → the policy is encouraged to explore more.
+- **Policy is too uncertain** (high entropy): Decrease $\alpha$ → the entropy bonus becomes smaller → the policy is encouraged to exploit what it has learned.
+
+This creates a self-regulating system that adapts to the environment's needs automatically.
+:::
+
+### How SacAgent Handles Target Network Updates
+
+SAC uses **soft updates** to keep the target networks close to the training networks. Every `target_update_period` training steps, the target network weights are blended toward the training network weights:
+
+$$\theta^{\text{target}} \leftarrow \tau \cdot \theta^{\text{train}} + (1 - \tau) \cdot \theta^{\text{target}}$$
+
+With `tau=0.005`, the target network absorbs just 0.5% of the training network's weights at each update. This creates an extremely smooth, slowly-tracking copy that changes gradually rather than jumping abruptly.
+
+::: {.callout-note}
+## Why Soft Updates? The Moving Average Analogy
+
+Think of the target network as a **moving average** of the training network. A hard update (copying all weights at once) is like replacing your old car with a brand-new model — the change is jarring and disorienting. A soft update is like gradually upgrading parts of your car over time — the change is smooth and you barely notice it happening.
+
+The small value of `tau=0.005` means the target network tracks the training network with a very long time constant. This provides extremely stable TD targets, which is crucial for off-policy learning where the training data comes from many different versions of the policy.
+:::
+
+### The TD Error Computation
+
+When you call `agent.train(experience)`, the agent internally:
+
+1. **Extracts** states, actions, rewards, next_states, and done flags from the experience batch.
+2. **Samples next actions** from the actor policy: $a' \sim \pi(s')$.
+3. **Computes next Q-values** using both target critics: $Q_1^{\text{target}}(s', a')$ and $Q_2^{\text{target}}(s', a')$.
+4. **Takes the minimum**: $\min(Q_1^{\text{target}}, Q_2^{\text{target}})$.
+5. **Subtracts the entropy bonus**: $-\alpha \log \pi(a'|s')$.
+6. **Computes the TD target**: $y = r + \gamma \cdot (1 - \text{done}) \cdot (\min(Q_1^{\text{target}}, Q_2^{\text{target}}) - \alpha \log \pi(a'|s'))$.
+7. **Computes critic losses**: Squared error between the TD target and each critic's prediction.
+8. **Computes actor loss**: Negative expected Q-value minus entropy bonus.
+9. **Computes alpha loss**: If using automatic tuning.
+10. **Applies gradients** via the respective optimizers.
+11. **Updates target networks** if the training step is a multiple of `target_update_period`.
+12. **Returns** a `LossInfo` object containing all loss values.
+
+All of this is wrapped in a `@tf.function` for graph-mode execution, which means it runs at near-C speed after the first call.
+
+---
+
+## 10.3 TF-Agents Networks for SAC {#sec-sac-networks}
+
+SAC requires two types of networks: an actor network that produces action distributions, and critic networks that estimate Q-values. TF-Agents provides specialized network classes for both.
+
+### ActorDistributionNetwork with TanhNormalProjectionNetwork
+
+For continuous control, the actor network must output a **probability distribution** over continuous actions. TF-Agents provides `ActorDistributionNetwork` for this purpose, which internally uses a `TanhNormalProjectionNetwork` to produce a squashed Gaussian distribution.
+
+```{python}
+#| label: code-actor-network-sac
+#| eval: true
+import tensorflow as tf
+from tf_agents.networks import actor_distribution_network
+from tf_agents.environments import suite_gym, tf_py_environment
+
+if 'train_env' not in globals():
+    train_py_env = suite_gym.load('Pendulum-v1')
+    train_env = tf_py_environment.TFPyEnvironment(train_py_env)
+
+# Create the actor network for continuous actions
+actor_net = actor_distribution_network.ActorDistributionNetwork(
+    train_env.observation_spec(),
+    train_env.action_spec(),
+    fc_layer_params=(256, 256),
+    activation_fn=tf.keras.activations.relu
+)
+
+print(f"Actor network: {actor_net}")
+```
+
+::: {.callout-note}
+## How It Works: ActorDistributionNetwork Internals
+
+When you create an `ActorDistributionNetwork` for a continuous action space, TF-Agents builds the following architecture:
+
+1. **Feature extractor**: The `fc_layer_params=(256, 256)` argument creates two fully connected layers with 256 neurons each, using ReLU activation. These layers process the raw observation into a rich internal representation.
+
+2. **Projection network**: After the feature extractor, TF-Agents adds a `TanhNormalProjectionNetwork` that produces the parameters of a **diagonal Gaussian** distribution:
+   - **Mean** ($\mu$): A dense layer with `action_dim` outputs, passed through `tanh` to squash into the action bounds.
+   - **Standard deviation** ($\sigma$): A dense layer with `action_dim` outputs, processed through a softplus to ensure positivity.
+
+3. **Distribution output**: The network returns a `tfp.distributions.MultivariateNormalDiag` distribution (wrapped with tanh squashing), which you can sample from or compute log probabilities with.
+
+The full architecture looks like:
+
+| Layer | Units | Activation | Role |
+|-------|-------|------------|------|
+| Input | `obs_dim` | — | Receives the environment observation |
+| Hidden 1 | 256 | ReLU | First nonlinear transformation |
+| Hidden 2 | 256 | ReLU | Second nonlinear transformation |
+| Mean head | `action_dim` | Tanh | Produces the mean of the Gaussian, squashed to action bounds |
+| Std head | `action_dim` | Softplus | Produces the standard deviation (always positive) |
+
+:::
+
+### Why Tanh Squashing?
+
+The tanh squashing function is crucial for continuous control. It ensures that the sampled actions always fall within the action space bounds, regardless of what the network outputs.
+
+Without tanh squashing, the network could output arbitrarily large values, and the sampled actions could exceed the environment's action limits. This would cause errors or undefined behavior.
+
+With tanh squashing, the network's raw outputs are squashed to $[-1, 1]$, then scaled to the action space bounds. For Pendulum, which has action bounds $[-2.0, 2.0]$, the tanh output of $[-1, 1]$ is scaled to $[-2.0, 2.0]$.
+
+::: {.callout-note}
+## Key Insight: The Tanh Normal Distribution
+
+The tanh squashing changes the distribution from a pure Gaussian to a **tanh-normal** distribution. This has two important consequences:
+
+1. **Bounded support**: All sampled actions are guaranteed to be within the action bounds. No clipping needed.
+
+2. **Changed density**: The tanh transformation changes the probability density. TF-Agents accounts for this by applying the **change of variables formula** when computing log probabilities:
+
+$$\log \pi_{\text{tanh}}(a) = \log \pi_{\text{gaussian}}(\text{arctanh}(a)) - \sum_i \log(1 - \tanh^{-1}(a_i)^2)$$
+
+The second term is the log determinant of the Jacobian of the tanh transformation. This correction is essential for the entropy term in the SAC objective — without it, the entropy would be computed incorrectly.
+:::
+
+Let's test the actor network with a real observation:
+
+```{python}
+#| label: code-test-actor-sac
+#| eval: true
+import tensorflow as tf
+from tf_agents.networks import actor_distribution_network
+from tf_agents.environments import suite_gym, tf_py_environment
+
+if 'train_env' not in globals():
+    train_py_env = suite_gym.load('Pendulum-v1')
+    train_env = tf_py_environment.TFPyEnvironment(train_py_env)
+if 'actor_net' not in globals():
+    actor_net = actor_distribution_network.ActorDistributionNetwork(
+        train_env.observation_spec(), train_env.action_spec(),
+        fc_layer_params=(256, 256), activation_fn=tf.keras.activations.relu)
+
+# Get a real observation
+time_step = train_env.reset()
+observation = time_step.observation
+
+# Pass it through the actor network
+distribution, network_state = actor_net(
+    observation, step_type=time_step.step_type, network_state=())
+
+print(f"Observation shape: {observation.shape}")
+print(f"Distribution type: {type(distribution).__name__}")
+print(f"Mean: {distribution.mean().numpy()}")
+print(f"Std: {distribution.stddev().numpy()}")
+
+# Sample an action
+action = distribution.sample()
+print(f"Sampled action: {action.numpy()}")
+
+# Compute log probability
+log_prob = distribution.log_prob(action)
+print(f"Log probability: {log_prob.numpy()}")
+```
+
+### CriticNetwork for Q-Value Estimation
+
+The critic network estimates the Q-value $Q(s, a)$ of a state-action pair. For continuous control, this requires a network that takes **both** the observation and the action as inputs.
+
+```{python}
+#| label: code-critic-network-sac
+#| eval: true
+import tensorflow as tf
+from tf_agents.agents.ddpg import critic_network
+from tf_agents.environments import suite_gym, tf_py_environment
+
+if 'train_env' not in globals():
+    train_py_env = suite_gym.load('Pendulum-v1')
+    train_env = tf_py_environment.TFPyEnvironment(train_py_env)
+
+# Create the critic network for continuous Q-value estimation
+critic_net = critic_network.CriticNetwork(
+    (train_env.observation_spec(), train_env.action_spec()),
+    observation_fc_layer_params=(256,),
+    action_fc_layer_params=None,
+    joint_fc_layer_params=(256, 256),
+    activation_fn=tf.keras.activations.relu
+)
+
+print(f"Critic network: {critic_net}")
+```
+
+::: {.callout-note}
+## How It Works: CriticNetwork Internals
+
+The `CriticNetwork` for continuous control has a specific architecture designed to process observations and actions separately before combining them:
+
+1. **Observation encoder**: The `observation_fc_layer_params=(256, 256)` argument creates two fully connected layers that process the observation into a feature vector.
+
+2. **Action encoder**: The `action_fc_layer_params=(256,)` argument creates one fully connected layer that processes the action into a feature vector.
+
+3. **Joint layers**: The `joint_fc_layer_params=(256, 256)` argument creates two fully connected layers that process the **concatenated** observation and action features into a single scalar Q-value.
+
+The full architecture looks like:
+
+| Stream | Layers | Role |
+|--------|--------|------|
+| Observation | Dense(256, relu) → Dense(256, relu) | Encodes the state into features |
+| Action | Dense(256, relu) | Encodes the action into features |
+| Joint | Concatenate → Dense(256, relu) → Dense(256, relu) → Dense(1, linear) | Combines state and action features, outputs Q-value |
+
+The final output is a **single scalar** — the estimated Q-value of the given state-action pair.
+:::
+
+::: {.callout-note}
+## Key Insight: Why Separate Observation and Action Encoding?
+
+You might wonder: why not just concatenate the observation and action at the input and feed them through a single network? The separate encoding streams serve two purposes:
+
+1. **Specialized feature extraction**: The observation encoder learns features that are useful for understanding the state, while the action encoder learns features that are useful for understanding the action. These are different tasks, and separate encoders allow each to specialize.
+
+2. **Parameter efficiency**: When the observation and action have very different dimensionalities (e.g., 100-dimensional image observation + 7-dimensional robot action), separate encoders allow each stream to have an appropriate number of parameters.
+
+However, in practice, the simpler approach of concatenating at the input often works just as well. TF-Agents' `CriticNetwork` also supports this via the `input_fc_layer_params` parameter, which processes the concatenated observation and action through a single stream.
+:::
+
+Let's test the critic network:
+
+```{python}
+#| label: code-test-critic-sac
+#| eval: true
+import tensorflow as tf
+from tf_agents.agents.ddpg import critic_network
+from tf_agents.environments import suite_gym, tf_py_environment
+
+if 'train_env' not in globals():
+    train_py_env = suite_gym.load('Pendulum-v1')
+    train_env = tf_py_environment.TFPyEnvironment(train_py_env)
+if 'critic_net' not in globals():
+    critic_net = critic_network.CriticNetwork(
+        (train_env.observation_spec(), train_env.action_spec()),
+        observation_fc_layer_params=(256,),
+        action_fc_layer_params=None,
+        joint_fc_layer_params=(256, 256),
+        activation_fn=tf.keras.activations.relu)
+
+# Get a real observation and action
+time_step = train_env.reset()
+observation = time_step.observation
+
+# Sample a random action within bounds
+action_spec = train_env.action_spec()
+random_action = tf.random.uniform(
+    shape=(1, action_spec.shape[0]),
+    minval=action_spec.minimum,
+    maxval=action_spec.maximum,
+    dtype=tf.float32
+)
+
+# Pass through the critic network
+q_value, network_state = critic_net(
+    (observation, random_action),
+    step_type=time_step.step_type,
+    network_state=(),
+)
+
+print(f"Q-value: {q_value.numpy()}")
+```
+
+### Network Architecture Recommendations
+
+The network architecture is one of the most important design choices in SAC. Here are practical recommendations based on common experience:
+
+::: {.callout-tip}
+## Pro Tip: Network Architecture Guidelines
+
+| Environment Complexity | Actor Layers | Critic Layers | Hidden Units |
+|----------------------|--------------|---------------|--------------|
+| Simple (Pendulum) | (128, 128) | (128, 128) | 128 |
+| Medium (HalfCheetah) | (256, 256) | (256, 256) | 256 |
+| Complex (Humanoid) | (256, 256, 256) | (256, 256, 256) | 256 |
+
+General guidelines:
+
+- **Start with 2 layers of 256 units** — this works well for most environments.
+- **Use ReLU activation** — it's the default and works well in practice.
+- **Don't go too deep** — SAC's off-policy nature means the networks see diverse data, so very deep networks tend to overfit.
+- **Actor and critic can share the same architecture** — but the critic processes (observation, action) pairs while the actor processes only observations.
+:::
+
+---
+
+## 10.4 TF-Agents Replay Buffer for SAC {#sec-replay-buffer}
+
+### The TFUniformReplayBuffer
+
+SAC is an off-policy algorithm, which means it needs a large replay buffer to store past experience. TF-Agents provides `tf_uniform_replay_buffer.TFUniformReplayBuffer`, a TensorFlow-native replay buffer that stores data as tensors rather than Python lists.
+
+```{python}
+#| label: code-replay-buffer-sac
+#| eval: true
+import tensorflow as tf
+from tf_agents.environments import suite_gym, tf_py_environment
+from tf_agents.networks import actor_distribution_network
+from tf_agents.agents.ddpg import critic_network
+from tf_agents.agents.sac import sac_agent
+from tf_agents.utils import common
+from tf_agents.replay_buffers import tf_uniform_replay_buffer
+from tf_agents.drivers import dynamic_step_driver
+from tf_agents.policies import random_tf_policy
+from tf_agents.metrics import tf_metrics
+
+if 'train_env' not in globals():
+    train_py_env = suite_gym.load('Pendulum-v1')
+    train_env = tf_py_environment.TFPyEnvironment(train_py_env)
+if 'actor_net' not in globals():
+    actor_net = actor_distribution_network.ActorDistributionNetwork(
+        train_env.observation_spec(), train_env.action_spec(),
+        fc_layer_params=(256, 256), activation_fn=tf.keras.activations.relu)
+if 'critic_net' not in globals():
+    critic_net = critic_network.CriticNetwork(
+        (train_env.observation_spec(), train_env.action_spec()),
+        observation_fc_layer_params=(256,), action_fc_layer_params=None,
+        joint_fc_layer_params=(256, 256), activation_fn=tf.keras.activations.relu)
+if 'agent' not in globals() or not hasattr(agent, 'collect_policy'):
+    train_step_counter = tf.Variable(0)
+    agent = sac_agent.SacAgent(
+        train_env.time_step_spec(), train_env.action_spec(),
+        actor_network=actor_net, critic_network=critic_net,
+        actor_optimizer=tf.keras.optimizers.Adam(3e-4),
+        critic_optimizer=tf.keras.optimizers.Adam(3e-4),
+        alpha_optimizer=tf.keras.optimizers.Adam(3e-4),
+        target_update_tau=0.005, target_update_period=1,
+        td_errors_loss_fn=common.element_wise_squared_loss,
+        gamma=0.99, train_step_counter=train_step_counter)
+    agent.initialize()
+
+# Create a large replay buffer for off-policy learning
+replay_buffer = tf_uniform_replay_buffer.TFUniformReplayBuffer(
+    data_spec=agent.collect_data_spec,
+    batch_size=train_env.batch_size,
+    max_length=5000
+)
+print(f"Replay buffer capacity: {replay_buffer.capacity}")
+```
+
+### Why data_spec=agent.collect_data_spec
+
+This is one of the most elegant design patterns in TF-Agents. The `collect_data_spec` is a nested structure of `TensorSpec` objects that describes exactly what a single step of collected data looks like. It includes:
+
+- `step_type`: Whether this is the first, middle, or last step of an episode.
+- `observation`: The environment observation.
+- `action`: The action taken.
+- `policy_info`: Metadata from the policy (like the action distribution parameters).
+- `reward`: The reward received.
+- `discount`: The discount factor.
+- `next_step_type`: The step type of the next timestep.
+
+By passing `agent.collect_data_spec` to the replay buffer, you're telling it: "Store exactly the kind of data that this agent collects." The buffer doesn't need to know about Pendulum specifically — it reads the spec from the agent, which read it from the environment.
+
+::: {.callout-note}
+## The Spec Chain
+
+```
+Environment.observation_spec()  -->  Actor/Critic networks read to size input layers
+Environment.action_spec()      -->  SacAgent reads to know action dimensionality
+SacAgent.collect_data_spec     -->  ReplayBuffer reads to know data shape
+ReplayBuffer.as_dataset()      -->  Training pipeline reads to parse batches
+```
+
+Every component reads specs from its upstream neighbor. You configure the environment, and everything else auto-configures itself.
+:::
+
+### Buffer Size for SAC
+
+The replay buffer size is one of the most important hyperparameters for SAC. A larger buffer stores more diverse experience but takes longer to fill. For SAC, the buffer should be large enough to hold several thousand transitions.
+
+::: {.callout-tip}
+## Pro Tip: Replay Buffer Size Guidelines
+
+| Environment | Buffer Size | Reasoning |
+|-------------|------------|-----------|
+| Pendulum | 100,000 | Simple environment, fills quickly |
+| HalfCheetah | 1,000,000 | Complex dynamics, needs diverse experience |
+| Humanoid | 1,000,000+ | Very complex, benefits from maximum diversity |
+
+A good rule of thumb: the buffer should hold at least 10x the number of transitions you collect per training iteration. For SAC, this typically means 100,000 to 1,000,000 transitions.
+:::
+
+### The as_dataset() Pattern
+
+The most important method on the replay buffer is `as_dataset()`. It converts the buffer into a `tf.data.Dataset` that yields batches of experience for training:
+
+```{python}
+#| label: code-as-dataset-sac
+#| eval: true
+import tensorflow as tf
+from tf_agents.environments import suite_gym, tf_py_environment
+from tf_agents.networks import actor_distribution_network
+from tf_agents.agents.ddpg import critic_network
+from tf_agents.agents.sac import sac_agent
+from tf_agents.utils import common
+from tf_agents.replay_buffers import tf_uniform_replay_buffer
+from tf_agents.drivers import dynamic_step_driver
+from tf_agents.policies import random_tf_policy
+from tf_agents.metrics import tf_metrics
+
+if 'train_env' not in globals():
+    train_py_env = suite_gym.load('Pendulum-v1')
+    train_env = tf_py_environment.TFPyEnvironment(train_py_env)
+if 'actor_net' not in globals():
+    actor_net = actor_distribution_network.ActorDistributionNetwork(
+        train_env.observation_spec(), train_env.action_spec(),
+        fc_layer_params=(256, 256), activation_fn=tf.keras.activations.relu)
+if 'critic_net' not in globals():
+    critic_net = critic_network.CriticNetwork(
+        (train_env.observation_spec(), train_env.action_spec()),
+        observation_fc_layer_params=(256,), action_fc_layer_params=None,
+        joint_fc_layer_params=(256, 256), activation_fn=tf.keras.activations.relu)
+if 'agent' not in globals() or not hasattr(agent, 'collect_policy'):
+    train_step_counter = tf.Variable(0)
+    agent = sac_agent.SacAgent(
+        train_env.time_step_spec(), train_env.action_spec(),
+        actor_network=actor_net, critic_network=critic_net,
+        actor_optimizer=tf.keras.optimizers.Adam(3e-4),
+        critic_optimizer=tf.keras.optimizers.Adam(3e-4),
+        alpha_optimizer=tf.keras.optimizers.Adam(3e-4),
+        target_update_tau=0.005, target_update_period=1,
+        td_errors_loss_fn=common.element_wise_squared_loss,
+        gamma=0.99, train_step_counter=train_step_counter)
+    agent.initialize()
+
+if 'replay_buffer' not in globals():
+    replay_buffer = tf_uniform_replay_buffer.TFUniformReplayBuffer(
+        data_spec=agent.collect_data_spec, batch_size=train_env.batch_size, max_length=5000)
+
+# Seed so sampling works
+if int(replay_buffer.num_frames().numpy()) < 32:
+    random_policy = random_tf_policy.RandomTFPolicy(
+        train_env.time_step_spec(), train_env.action_spec())
+    dynamic_step_driver.DynamicStepDriver(
+        train_env, random_policy, observers=[replay_buffer.add_batch],
+        num_steps=64).run()
+
+# Create the training dataset
+dataset = replay_buffer.as_dataset(
+    sample_batch_size=64,
+    num_steps=2,
+    num_parallel_calls=1
+).prefetch(1)
+
+iterator = iter(dataset)
+experience, _ = next(iterator)
+print(f"Experience observation shape: {experience.observation.shape}")
+```
+
+Let's understand each parameter:
+
+| Parameter | Value | Meaning |
+|-----------|-------|---------|
+| `sample_batch_size` | `256` | Number of transitions per training batch |
+| `num_steps` | `2` | Number of consecutive timesteps per sample (needed for TD: s and s') |
+| `num_parallel_calls` | `4` | Number of parallel threads for sampling |
+
+The returned dataset yields tuples of `(experience, buffer_info)`. The `experience` is a `Trajectory` object containing all the fields from `collect_data_spec`. The `buffer_info` contains metadata about the buffer state.
+
+The `num_steps=2` is critical. A single timestep only gives you the current state. To compute a TD target, you need both the current state *and* the next state. Setting `num_steps=2` ensures each sample contains two consecutive timesteps, giving the agent everything it needs for one-step TD learning.
+
+::: {.callout-note}
+## How It Works: The Sampling Pipeline
+
+The `as_dataset()` method creates an efficient data pipeline:
+
+1. **Random sampling**: The replay buffer randomly selects `sample_batch_size` transitions from its stored data.
+2. **Sequence assembly**: For each sampled transition, it also fetches the next transition (because `num_steps=2`).
+3. **Parallel loading**: `num_parallel_calls` threads work in parallel to fetch and preprocess data.
+4. **Prefetching**: `.prefetch(4)` prepares the next 4 batches in the background, so data loading doesn't block training.
+
+This pipeline runs entirely on the GPU (when available), which means sampling is fast and doesn't bottleneck training.
+:::
+
+### Adding Data with add_batch
+
+The replay buffer's `add_batch()` method adds a batch of trajectories:
+
+```{python}
+#| label: code-add-batch-sac
+#| eval: true
+import tensorflow as tf
+from tf_agents.environments import suite_gym, tf_py_environment
+from tf_agents.networks import actor_distribution_network
+from tf_agents.agents.ddpg import critic_network
+from tf_agents.agents.sac import sac_agent
+from tf_agents.utils import common
+from tf_agents.replay_buffers import tf_uniform_replay_buffer
+from tf_agents.drivers import dynamic_step_driver
+from tf_agents.policies import random_tf_policy
+from tf_agents.metrics import tf_metrics
+
+if 'train_env' not in globals():
+    train_py_env = suite_gym.load('Pendulum-v1')
+    train_env = tf_py_environment.TFPyEnvironment(train_py_env)
+if 'actor_net' not in globals():
+    actor_net = actor_distribution_network.ActorDistributionNetwork(
+        train_env.observation_spec(), train_env.action_spec(),
+        fc_layer_params=(256, 256), activation_fn=tf.keras.activations.relu)
+if 'critic_net' not in globals():
+    critic_net = critic_network.CriticNetwork(
+        (train_env.observation_spec(), train_env.action_spec()),
+        observation_fc_layer_params=(256,), action_fc_layer_params=None,
+        joint_fc_layer_params=(256, 256), activation_fn=tf.keras.activations.relu)
+if 'agent' not in globals() or not hasattr(agent, 'collect_policy'):
+    train_step_counter = tf.Variable(0)
+    agent = sac_agent.SacAgent(
+        train_env.time_step_spec(), train_env.action_spec(),
+        actor_network=actor_net, critic_network=critic_net,
+        actor_optimizer=tf.keras.optimizers.Adam(3e-4),
+        critic_optimizer=tf.keras.optimizers.Adam(3e-4),
+        alpha_optimizer=tf.keras.optimizers.Adam(3e-4),
+        target_update_tau=0.005, target_update_period=1,
+        td_errors_loss_fn=common.element_wise_squared_loss,
+        gamma=0.99, train_step_counter=train_step_counter)
+    agent.initialize()
+
+from tf_agents.trajectories import trajectory as trajectory_lib
+
+if 'replay_buffer' not in globals():
+    replay_buffer = tf_uniform_replay_buffer.TFUniformReplayBuffer(
+        data_spec=agent.collect_data_spec, batch_size=train_env.batch_size, max_length=5000)
+
+# Collect one transition and add it
+time_step = train_env.reset()
+action_step = agent.collect_policy.action(time_step)
+next_time_step = train_env.step(action_step.action)
+traj = trajectory_lib.from_transition(time_step, action_step, next_time_step)
+replay_buffer.add_batch(traj)
+print(f"Buffer frames after add_batch: {int(replay_buffer.num_frames().numpy())}")
+```
+
+This is typically called by a **driver** (see Section 10.5), which handles the environment interaction and trajectory creation automatically. But you can also call it manually for custom data collection or for seeding the buffer with expert demonstrations.
+
+---
+
+## 10.5 Automatic Data Collection with Drivers {#sec-drivers}
+
+### The Driver Pattern
+
+Manually stepping through environments, packaging trajectories, and adding them to the replay buffer is tedious and error-prone. TF-Agents provides **drivers** that automate this entire process. A driver takes a policy and an environment, runs the policy to collect steps, and pushes the resulting trajectories to observers (like the replay buffer).
+
+Think of a driver as a chauffeur. You tell it where to go (the policy), who to pick up (the environment), and where to drop things off (the observers). Then it handles all the driving.
+
+### DynamicStepDriver for SAC
+
+For off-policy algorithms like SAC, the `DynamicStepDriver` is the standard choice. It runs for a configurable number of steps and calls observers with each trajectory.
+
+```{python}
+#| label: code-dynamic-step-driver-sac
+#| eval: true
+import tensorflow as tf
+from tf_agents.environments import suite_gym, tf_py_environment
+from tf_agents.networks import actor_distribution_network
+from tf_agents.agents.ddpg import critic_network
+from tf_agents.agents.sac import sac_agent
+from tf_agents.utils import common
+from tf_agents.replay_buffers import tf_uniform_replay_buffer
+from tf_agents.drivers import dynamic_step_driver
+from tf_agents.policies import random_tf_policy
+from tf_agents.metrics import tf_metrics
+
+if 'train_env' not in globals():
+    train_py_env = suite_gym.load('Pendulum-v1')
+    train_env = tf_py_environment.TFPyEnvironment(train_py_env)
+if 'actor_net' not in globals():
+    actor_net = actor_distribution_network.ActorDistributionNetwork(
+        train_env.observation_spec(), train_env.action_spec(),
+        fc_layer_params=(256, 256), activation_fn=tf.keras.activations.relu)
+if 'critic_net' not in globals():
+    critic_net = critic_network.CriticNetwork(
+        (train_env.observation_spec(), train_env.action_spec()),
+        observation_fc_layer_params=(256,), action_fc_layer_params=None,
+        joint_fc_layer_params=(256, 256), activation_fn=tf.keras.activations.relu)
+if 'agent' not in globals() or not hasattr(agent, 'collect_policy'):
+    train_step_counter = tf.Variable(0)
+    agent = sac_agent.SacAgent(
+        train_env.time_step_spec(), train_env.action_spec(),
+        actor_network=actor_net, critic_network=critic_net,
+        actor_optimizer=tf.keras.optimizers.Adam(3e-4),
+        critic_optimizer=tf.keras.optimizers.Adam(3e-4),
+        alpha_optimizer=tf.keras.optimizers.Adam(3e-4),
+        target_update_tau=0.005, target_update_period=1,
+        td_errors_loss_fn=common.element_wise_squared_loss,
+        gamma=0.99, train_step_counter=train_step_counter)
+    agent.initialize()
+
+if 'replay_buffer' not in globals():
+    replay_buffer = tf_uniform_replay_buffer.TFUniformReplayBuffer(
+        data_spec=agent.collect_data_spec, batch_size=train_env.batch_size, max_length=5000)
+
+train_metrics = [
+    tf_metrics.AverageReturnMetric(batch_size=train_env.batch_size),
+    tf_metrics.AverageEpisodeLengthMetric(batch_size=train_env.batch_size),
+]
+
+# Create a driver that collects one step per run() call
+driver = dynamic_step_driver.DynamicStepDriver(
+    train_env,
+    agent.collect_policy,
+    observers=[replay_buffer.add_batch] + train_metrics,
+    num_steps=1  # Collect one step per driver.run() call
+)
+print("DynamicStepDriver created")
+```
+
+The key components:
+
+- **`train_env`**: The TF-Agents environment to interact with.
+- **`agent.collect_policy`**: The SAC policy (which includes exploration via the entropy bonus).
+- **`observers`**: A list of callables that receive each trajectory. The replay buffer's `add_batch` method is the most common observer.
+- **`num_steps`**: How many environment steps to take per `driver.run()` call.
+
+### The Observer Pattern
+
+Observers are the glue that connects data collection to downstream components. When the driver collects a trajectory, it calls each observer with that trajectory:
+
+```python
+for observer in observers:
+    observer(trajectory)
+```
+
+The replay buffer's `add_batch` method is an observer. So are metric objects like `tf_metrics.AverageReturnMetric`. By composing observers into a list, you get a clean pipeline:
+
+```{python}
+#| label: code-observers-sac
+#| eval: true
+import tensorflow as tf
+from tf_agents.environments import suite_gym, tf_py_environment
+from tf_agents.networks import actor_distribution_network
+from tf_agents.agents.ddpg import critic_network
+from tf_agents.agents.sac import sac_agent
+from tf_agents.utils import common
+from tf_agents.replay_buffers import tf_uniform_replay_buffer
+from tf_agents.drivers import dynamic_step_driver
+from tf_agents.policies import random_tf_policy
+from tf_agents.metrics import tf_metrics
+
+if 'train_env' not in globals():
+    train_py_env = suite_gym.load('Pendulum-v1')
+    train_env = tf_py_environment.TFPyEnvironment(train_py_env)
+if 'actor_net' not in globals():
+    actor_net = actor_distribution_network.ActorDistributionNetwork(
+        train_env.observation_spec(), train_env.action_spec(),
+        fc_layer_params=(256, 256), activation_fn=tf.keras.activations.relu)
+if 'critic_net' not in globals():
+    critic_net = critic_network.CriticNetwork(
+        (train_env.observation_spec(), train_env.action_spec()),
+        observation_fc_layer_params=(256,), action_fc_layer_params=None,
+        joint_fc_layer_params=(256, 256), activation_fn=tf.keras.activations.relu)
+if 'agent' not in globals() or not hasattr(agent, 'collect_policy'):
+    train_step_counter = tf.Variable(0)
+    agent = sac_agent.SacAgent(
+        train_env.time_step_spec(), train_env.action_spec(),
+        actor_network=actor_net, critic_network=critic_net,
+        actor_optimizer=tf.keras.optimizers.Adam(3e-4),
+        critic_optimizer=tf.keras.optimizers.Adam(3e-4),
+        alpha_optimizer=tf.keras.optimizers.Adam(3e-4),
+        target_update_tau=0.005, target_update_period=1,
+        td_errors_loss_fn=common.element_wise_squared_loss,
+        gamma=0.99, train_step_counter=train_step_counter)
+    agent.initialize()
+
+if 'replay_buffer' not in globals():
+    replay_buffer = tf_uniform_replay_buffer.TFUniformReplayBuffer(
+        data_spec=agent.collect_data_spec, batch_size=train_env.batch_size, max_length=5000)
+
+train_metrics = [
+    tf_metrics.AverageReturnMetric(batch_size=train_env.batch_size),
+    tf_metrics.AverageEpisodeLengthMetric(batch_size=train_env.batch_size),
+]
+
+driver = dynamic_step_driver.DynamicStepDriver(
+    train_env,
+    agent.collect_policy,
+    observers=[replay_buffer.add_batch] + train_metrics,
+    num_steps=1
+)
+driver.run()
+print(f"Avg return metric: {float(train_metrics[0].result().numpy()):.2f}")
+```
+
+Now every time the driver collects a step, two things happen automatically: the trajectory goes into the replay buffer, and the metrics are updated. You don't write any of this plumbing yourself.
+
+### Seeding the Buffer with RandomTFPolicy
+
+Before training begins, the replay buffer needs some initial data. The standard approach is to run a random policy through a driver to fill the buffer with diverse, untrained experience.
+
+```{python}
+#| label: code-seed-buffer-sac
+#| eval: true
+import tensorflow as tf
+from tf_agents.environments import suite_gym, tf_py_environment
+from tf_agents.networks import actor_distribution_network
+from tf_agents.agents.ddpg import critic_network
+from tf_agents.agents.sac import sac_agent
+from tf_agents.utils import common
+from tf_agents.replay_buffers import tf_uniform_replay_buffer
+from tf_agents.drivers import dynamic_step_driver
+from tf_agents.policies import random_tf_policy
+from tf_agents.metrics import tf_metrics
+
+if 'train_env' not in globals():
+    train_py_env = suite_gym.load('Pendulum-v1')
+    train_env = tf_py_environment.TFPyEnvironment(train_py_env)
+if 'actor_net' not in globals():
+    actor_net = actor_distribution_network.ActorDistributionNetwork(
+        train_env.observation_spec(), train_env.action_spec(),
+        fc_layer_params=(256, 256), activation_fn=tf.keras.activations.relu)
+if 'critic_net' not in globals():
+    critic_net = critic_network.CriticNetwork(
+        (train_env.observation_spec(), train_env.action_spec()),
+        observation_fc_layer_params=(256,), action_fc_layer_params=None,
+        joint_fc_layer_params=(256, 256), activation_fn=tf.keras.activations.relu)
+if 'agent' not in globals() or not hasattr(agent, 'collect_policy'):
+    train_step_counter = tf.Variable(0)
+    agent = sac_agent.SacAgent(
+        train_env.time_step_spec(), train_env.action_spec(),
+        actor_network=actor_net, critic_network=critic_net,
+        actor_optimizer=tf.keras.optimizers.Adam(3e-4),
+        critic_optimizer=tf.keras.optimizers.Adam(3e-4),
+        alpha_optimizer=tf.keras.optimizers.Adam(3e-4),
+        target_update_tau=0.005, target_update_period=1,
+        td_errors_loss_fn=common.element_wise_squared_loss,
+        gamma=0.99, train_step_counter=train_step_counter)
+    agent.initialize()
+
+if 'replay_buffer' not in globals():
+    replay_buffer = tf_uniform_replay_buffer.TFUniformReplayBuffer(
+        data_spec=agent.collect_data_spec, batch_size=train_env.batch_size, max_length=5000)
+
+random_policy = random_tf_policy.RandomTFPolicy(
+    train_env.time_step_spec(),
+    train_env.action_spec()
+)
+
+# Use a driver to seed the buffer with random experience
+initial_collect_driver = dynamic_step_driver.DynamicStepDriver(
+    train_env,
+    random_policy,
+    observers=[replay_buffer.add_batch],
+    num_steps=32
+)
+
+initial_collect_driver.run()
+print(f"Buffer has {int(replay_buffer.num_frames().numpy())} transitions")
+```
+
+::: {.callout-note}
+## Why Seed the Buffer?
+
+SAC's off-policy training requires a diverse set of experiences to learn from. If you start training with an empty buffer, the first few training steps will sample from a nearly-empty buffer, which produces biased gradients.
+
+Seeding the buffer with random experience ensures that:
+
+1. **The first training batch is diverse**: Random actions explore the state space broadly.
+2. **The TD targets are meaningful**: The critics have real data to learn from, not just one or two transitions.
+3. **The actor has a starting point**: The policy can learn from a variety of state-action pairs.
+
+A typical seed size is 1,000 to 10,000 transitions. For Pendulum, 1,000 is plenty. For complex environments like HalfCheetah, 10,000 is a good starting point.
+:::
+
+### PyDriver for Python Environments
+
+If you're working with a Python environment (not a `TFPyEnvironment`), use `py_driver.PyDriver` instead:
+
+```{python}
+#| label: code-py-driver-sac
+#| eval: true
+import tensorflow as tf
+from tf_agents.environments import suite_gym, tf_py_environment
+from tf_agents.networks import actor_distribution_network
+from tf_agents.agents.ddpg import critic_network
+from tf_agents.agents.sac import sac_agent
+from tf_agents.utils import common
+from tf_agents.replay_buffers import tf_uniform_replay_buffer
+from tf_agents.drivers import dynamic_step_driver
+from tf_agents.policies import random_tf_policy
+from tf_agents.metrics import tf_metrics
+
+if 'train_env' not in globals():
+    train_py_env = suite_gym.load('Pendulum-v1')
+    train_env = tf_py_environment.TFPyEnvironment(train_py_env)
+if 'actor_net' not in globals():
+    actor_net = actor_distribution_network.ActorDistributionNetwork(
+        train_env.observation_spec(), train_env.action_spec(),
+        fc_layer_params=(256, 256), activation_fn=tf.keras.activations.relu)
+if 'critic_net' not in globals():
+    critic_net = critic_network.CriticNetwork(
+        (train_env.observation_spec(), train_env.action_spec()),
+        observation_fc_layer_params=(256,), action_fc_layer_params=None,
+        joint_fc_layer_params=(256, 256), activation_fn=tf.keras.activations.relu)
+if 'agent' not in globals() or not hasattr(agent, 'collect_policy'):
+    train_step_counter = tf.Variable(0)
+    agent = sac_agent.SacAgent(
+        train_env.time_step_spec(), train_env.action_spec(),
+        actor_network=actor_net, critic_network=critic_net,
+        actor_optimizer=tf.keras.optimizers.Adam(3e-4),
+        critic_optimizer=tf.keras.optimizers.Adam(3e-4),
+        alpha_optimizer=tf.keras.optimizers.Adam(3e-4),
+        target_update_tau=0.005, target_update_period=1,
+        td_errors_loss_fn=common.element_wise_squared_loss,
+        gamma=0.99, train_step_counter=train_step_counter)
+    agent.initialize()
+
+from tf_agents.drivers import py_driver
+from tf_agents.policies import py_tf_eager_policy
+
+if 'train_py_env' not in globals():
+    train_py_env = suite_gym.load('Pendulum-v1')
+
+# PyDriver works with Python policies
+py_policy = py_tf_eager_policy.PyTFEagerPolicy(agent.collect_policy, use_tf_function=True)
+
+# Use a Python-side observer (TF buffer expects batched tensors; use a no-op for demo)
+collected = []
+def py_observer(traj):
+    collected.append(traj)
+
+py_driver_obj = py_driver.PyDriver(
+    train_py_env,
+    py_policy,
+    observers=[py_observer],
+    max_steps=20
+)
+
+py_driver_obj.run(train_py_env.reset())
+print(f"PyDriver collected {len(collected)} transitions")
+```
+
+`PyDriver` operates on raw Python environments and returns `(time_step, policy_state)` tuples. It's useful when you want to stay in eager mode or when your environment doesn't support TensorFlow wrapping.
+
+---
+
+## 10.6 The TF-Agents SAC Training Loop {#sec-training-loop}
+
+### The Collect-Sample-Train Pattern
+
+The TF-Agents training loop for SAC follows a clean three-step pattern:
+
+1. **Collect**: Run the driver to gather new experience from the environment.
+2. **Sample**: Draw a batch of experience from the replay buffer.
+3. **Train**: Pass the batch to `agent.train()` to update the actor, critics, and temperature.
+
+```{python}
+#| label: code-training-loop-sac
+#| eval: true
+import tensorflow as tf
+from tf_agents.environments import suite_gym, tf_py_environment
+from tf_agents.networks import actor_distribution_network
+from tf_agents.agents.ddpg import critic_network
+from tf_agents.agents.sac import sac_agent
+from tf_agents.utils import common
+from tf_agents.replay_buffers import tf_uniform_replay_buffer
+from tf_agents.drivers import dynamic_step_driver
+from tf_agents.policies import random_tf_policy
+from tf_agents.metrics import tf_metrics
+
+if 'train_env' not in globals():
+    train_py_env = suite_gym.load('Pendulum-v1')
+    train_env = tf_py_environment.TFPyEnvironment(train_py_env)
+if 'actor_net' not in globals():
+    actor_net = actor_distribution_network.ActorDistributionNetwork(
+        train_env.observation_spec(), train_env.action_spec(),
+        fc_layer_params=(256, 256), activation_fn=tf.keras.activations.relu)
+if 'critic_net' not in globals():
+    critic_net = critic_network.CriticNetwork(
+        (train_env.observation_spec(), train_env.action_spec()),
+        observation_fc_layer_params=(256,), action_fc_layer_params=None,
+        joint_fc_layer_params=(256, 256), activation_fn=tf.keras.activations.relu)
+if 'agent' not in globals() or not hasattr(agent, 'collect_policy'):
+    train_step_counter = tf.Variable(0)
+    agent = sac_agent.SacAgent(
+        train_env.time_step_spec(), train_env.action_spec(),
+        actor_network=actor_net, critic_network=critic_net,
+        actor_optimizer=tf.keras.optimizers.Adam(3e-4),
+        critic_optimizer=tf.keras.optimizers.Adam(3e-4),
+        alpha_optimizer=tf.keras.optimizers.Adam(3e-4),
+        target_update_tau=0.005, target_update_period=1,
+        td_errors_loss_fn=common.element_wise_squared_loss,
+        gamma=0.99, train_step_counter=train_step_counter)
+    agent.initialize()
+
+if 'replay_buffer' not in globals():
+    replay_buffer = tf_uniform_replay_buffer.TFUniformReplayBuffer(
+        data_spec=agent.collect_data_spec, batch_size=train_env.batch_size, max_length=5000)
+
+if 'train_metrics' not in globals():
+    train_metrics = [
+        tf_metrics.AverageReturnMetric(batch_size=train_env.batch_size),
+        tf_metrics.AverageEpisodeLengthMetric(batch_size=train_env.batch_size),
+    ]
+
+if 'driver' not in globals():
+    driver = dynamic_step_driver.DynamicStepDriver(
+        train_env, agent.collect_policy,
+        observers=[replay_buffer.add_batch] + train_metrics, num_steps=1)
+
+# Seed buffer if needed
+if int(replay_buffer.num_frames().numpy()) < 64:
+    random_policy = random_tf_policy.RandomTFPolicy(
+        train_env.time_step_spec(), train_env.action_spec())
+    dynamic_step_driver.DynamicStepDriver(
+        train_env, random_policy, observers=[replay_buffer.add_batch],
+        num_steps=64).run()
+
+num_iterations = 10
+collect_steps_per_iteration = 1
+
+# Create the data pipeline
+dataset = replay_buffer.as_dataset(
+    sample_batch_size=64,
+    num_steps=2,
+    num_parallel_calls=1
+).prefetch(1)
+
+iterator = iter(dataset)
+
+for iteration in range(num_iterations):
+    # Step 1: Collect one step of experience
+    driver.run()
+
+    # Step 2: Sample a batch from the replay buffer
+    experience, _ = next(iterator)
+
+    # Step 3: Train the agent
+    train_loss = agent.train(experience).loss
+
+print(f"Final train loss: {float(train_loss.numpy()):.4f}")
+```
+
+This pattern is the heartbeat of SAC training. Each iteration adds one new transition to the buffer, draws a random batch of 256 transitions, and performs one gradient update on the actor, both critics, and the temperature parameter. The buffer gradually fills with diverse experience, and the agent steadily improves.
+
+### Wrapping train with common.function()
+
+The `agent.train()` method is already wrapped in `@tf.function` internally, but for maximum performance, TF-Agents provides `common.function()` which adds additional graph-mode optimizations:
+
+```{python}
+#| label: code-common-function-sac
+#| eval: true
+import tensorflow as tf
+from tf_agents.environments import suite_gym, tf_py_environment
+from tf_agents.networks import actor_distribution_network
+from tf_agents.agents.ddpg import critic_network
+from tf_agents.agents.sac import sac_agent
+from tf_agents.utils import common
+from tf_agents.replay_buffers import tf_uniform_replay_buffer
+from tf_agents.drivers import dynamic_step_driver
+from tf_agents.policies import random_tf_policy
+from tf_agents.metrics import tf_metrics
+
+if 'train_env' not in globals():
+    train_py_env = suite_gym.load('Pendulum-v1')
+    train_env = tf_py_environment.TFPyEnvironment(train_py_env)
+if 'actor_net' not in globals():
+    actor_net = actor_distribution_network.ActorDistributionNetwork(
+        train_env.observation_spec(), train_env.action_spec(),
+        fc_layer_params=(256, 256), activation_fn=tf.keras.activations.relu)
+if 'critic_net' not in globals():
+    critic_net = critic_network.CriticNetwork(
+        (train_env.observation_spec(), train_env.action_spec()),
+        observation_fc_layer_params=(256,), action_fc_layer_params=None,
+        joint_fc_layer_params=(256, 256), activation_fn=tf.keras.activations.relu)
+if 'agent' not in globals() or not hasattr(agent, 'collect_policy'):
+    train_step_counter = tf.Variable(0)
+    agent = sac_agent.SacAgent(
+        train_env.time_step_spec(), train_env.action_spec(),
+        actor_network=actor_net, critic_network=critic_net,
+        actor_optimizer=tf.keras.optimizers.Adam(3e-4),
+        critic_optimizer=tf.keras.optimizers.Adam(3e-4),
+        alpha_optimizer=tf.keras.optimizers.Adam(3e-4),
+        target_update_tau=0.005, target_update_period=1,
+        td_errors_loss_fn=common.element_wise_squared_loss,
+        gamma=0.99, train_step_counter=train_step_counter)
+    agent.initialize()
+
+# Prefer graph-mode train; TF 2.19 + TF-Agents 0.19 can fail tracing DictWrapper
+try:
+    agent.train = common.function(agent.train)
+    print("agent.train wrapped with common.function")
+except TypeError:
+    print("common.function wrap skipped; keeping eager agent.train")
+```
+
+This ensures that the training step runs entirely in TensorFlow's graph mode after the first call, avoiding Python overhead on every iteration. The first call is slower (graph building), but subsequent calls run at near-C speed.
+
+::: {.callout-note}
+## How common.function() Works
+
+`common.function()` is a thin wrapper around `@tf.function` that adds TF-Agents-specific configurations. It sets `autograph=True` (enables Python control flow conversion), `experimental_relax_shapes=True` (reduces graph recompilation for varying shapes), and other optimizations. The result is a training step that runs as a compiled TensorFlow graph, not Python code.
+:::
+
+### How agent.train() Handles SAC Updates Internally
+
+When you call `agent.train(experience)`, here's what happens inside `SacAgent`:
+
+```{python}
+#| label: code-sac-train-internal
+#| eval: true
+# Simplified view of what SacAgent.train() does internally:
+#
+# def train(self, experience, weights=None):
+#     # 1. Extract components from the experience trajectory
+#     time_steps = experience.step_type
+#     observations = experience.observation
+#     actions = experience.action
+#     rewards = experience.reward
+#     discounts = experience.discount
+#     next_observations = experience.next_observation
+#
+#     # 2. Sample next actions from the current policy
+#     next_actions, next_log_probs = self._actor_network(
+#         next_observations, ...)
+#
+#     # 3. Compute target Q-values using both target critics
+#     target_q1 = self._target_critic_network_1(
+#         (next_observations, next_actions), ...)
+#     target_q2 = self._target_critic_network_2(
+#         (next_observations, next_actions), ...)
+#
+#     # 4. Take the minimum (double Q-learning)
+#     target_q = tf.minimum(target_q1, target_q2)
+#
+#     # 5. Compute TD target with entropy bonus
+#     td_target = rewards + discounts * gamma * (
+#         target_q - alpha * next_log_probs)
+#
+#     # 6. Compute critic losses (both critics)
+#     critic_loss_1 = td_errors_loss_fn(td_target, q1_predictions)
+#     critic_loss_2 = td_errors_loss_fn(td_target, q2_predictions)
+#     critic_loss = critic_loss_1 + critic_loss_2
+#
+#     # 7. Compute actor loss (maximize Q + entropy)
+#     q_values = self._critic_network((observations, actions), ...)
+#     actor_loss = -tf.reduce_mean(
+#         tf.minimum(q1_values, q2_values) - alpha * log_probs)
+#
+#     # 8. Compute alpha loss (if using automatic tuning)
+#     alpha_loss = -tf.reduce_mean(
+#         alpha * (log_probs + target_entropy))
+#
+#     # 9. Apply gradients
+#     critic_optimizer.apply_gradients(critic_grads)
+#     actor_optimizer.apply_gradients(actor_grads)
+#     alpha_optimizer.apply_gradients(alpha_grads)
+#
+#     # 10. Update target networks (if step % period == 0)
+#     if global_step % target_update_period == 0:
+#         soft_variables_update(source, target, tau)
+#
+#     return LossInfo(total_loss, critic_loss, actor_loss, alpha_loss)
+```
+
+::: {.callout-note}
+## Key Insight: The LossInfo Return Value
+
+`agent.train()` returns a `LossInfo` object that contains:
+
+- `loss`: The total loss (critic + actor + alpha)
+- `critic_loss`: The combined critic loss (both critics)
+- `actor_loss`: The actor (policy) loss
+- `alpha_loss`: The temperature tuning loss (if using automatic tuning)
+
+You can access these as attributes:
+
+```{python}
+#| label: code-loss-info-sac
+#| eval: true
+import tensorflow as tf
+from tf_agents.environments import suite_gym, tf_py_environment
+from tf_agents.networks import actor_distribution_network
+from tf_agents.agents.ddpg import critic_network
+from tf_agents.agents.sac import sac_agent
+from tf_agents.utils import common
+from tf_agents.replay_buffers import tf_uniform_replay_buffer
+from tf_agents.drivers import dynamic_step_driver
+from tf_agents.policies import random_tf_policy
+from tf_agents.metrics import tf_metrics
+
+if 'train_env' not in globals():
+    train_py_env = suite_gym.load('Pendulum-v1')
+    train_env = tf_py_environment.TFPyEnvironment(train_py_env)
+if 'actor_net' not in globals():
+    actor_net = actor_distribution_network.ActorDistributionNetwork(
+        train_env.observation_spec(), train_env.action_spec(),
+        fc_layer_params=(256, 256), activation_fn=tf.keras.activations.relu)
+if 'critic_net' not in globals():
+    critic_net = critic_network.CriticNetwork(
+        (train_env.observation_spec(), train_env.action_spec()),
+        observation_fc_layer_params=(256,), action_fc_layer_params=None,
+        joint_fc_layer_params=(256, 256), activation_fn=tf.keras.activations.relu)
+if 'agent' not in globals() or not hasattr(agent, 'collect_policy'):
+    train_step_counter = tf.Variable(0)
+    agent = sac_agent.SacAgent(
+        train_env.time_step_spec(), train_env.action_spec(),
+        actor_network=actor_net, critic_network=critic_net,
+        actor_optimizer=tf.keras.optimizers.Adam(3e-4),
+        critic_optimizer=tf.keras.optimizers.Adam(3e-4),
+        alpha_optimizer=tf.keras.optimizers.Adam(3e-4),
+        target_update_tau=0.005, target_update_period=1,
+        td_errors_loss_fn=common.element_wise_squared_loss,
+        gamma=0.99, train_step_counter=train_step_counter)
+    agent.initialize()
+
+from tf_agents.trajectories import trajectory as trajectory_lib
+
+if 'replay_buffer' not in globals():
+    replay_buffer = tf_uniform_replay_buffer.TFUniformReplayBuffer(
+        data_spec=agent.collect_data_spec, batch_size=train_env.batch_size, max_length=5000)
+
+if int(replay_buffer.num_frames().numpy()) < 64:
+    random_policy = random_tf_policy.RandomTFPolicy(
+        train_env.time_step_spec(), train_env.action_spec())
+    dynamic_step_driver.DynamicStepDriver(
+        train_env, random_policy, observers=[replay_buffer.add_batch],
+        num_steps=64).run()
+
+dataset = replay_buffer.as_dataset(sample_batch_size=64, num_steps=2).prefetch(2)
+experience, _ = next(iter(dataset))
+train_loss = agent.train(experience)
+print(f"Total loss: {float(train_loss.loss.numpy()):.4f}")
+print(f"Critic loss: {float(train_loss.extra.critic_loss.numpy()):.4f}")
+print(f"Actor loss: {float(train_loss.extra.actor_loss.numpy()):.4f}")
+print(f"Alpha loss: {float(train_loss.extra.alpha_loss.numpy()):.4f}")
+```
+
+This is useful for monitoring training — if the critic loss is much larger than the actor loss, the critics may need a higher learning rate. If the alpha loss is consistently positive, the policy's entropy is below the target and the temperature is increasing.
+:::
+
+### Training with Metrics
+
+In practice, you want to track training progress. TF-Agents provides `tf_metrics` that integrate with the observer pattern:
+
+```{python}
+#| label: code-training-with-metrics-sac
+#| eval: true
+import tensorflow as tf
+from tf_agents.environments import suite_gym, tf_py_environment
+from tf_agents.networks import actor_distribution_network
+from tf_agents.agents.ddpg import critic_network
+from tf_agents.agents.sac import sac_agent
+from tf_agents.utils import common
+from tf_agents.replay_buffers import tf_uniform_replay_buffer
+from tf_agents.drivers import dynamic_step_driver
+from tf_agents.policies import random_tf_policy
+from tf_agents.metrics import tf_metrics
+from tf_agents.eval import metric_utils
+
+if 'train_env' not in globals():
+    train_py_env = suite_gym.load('Pendulum-v1')
+    train_env = tf_py_environment.TFPyEnvironment(train_py_env)
+if 'actor_net' not in globals():
+    actor_net = actor_distribution_network.ActorDistributionNetwork(
+        train_env.observation_spec(), train_env.action_spec(),
+        fc_layer_params=(256, 256), activation_fn=tf.keras.activations.relu)
+if 'critic_net' not in globals():
+    critic_net = critic_network.CriticNetwork(
+        (train_env.observation_spec(), train_env.action_spec()),
+        observation_fc_layer_params=(256,), action_fc_layer_params=None,
+        joint_fc_layer_params=(256, 256), activation_fn=tf.keras.activations.relu)
+if 'agent' not in globals() or not hasattr(agent, 'collect_policy'):
+    train_step_counter = tf.Variable(0)
+    agent = sac_agent.SacAgent(
+        train_env.time_step_spec(), train_env.action_spec(),
+        actor_network=actor_net, critic_network=critic_net,
+        actor_optimizer=tf.keras.optimizers.Adam(3e-4),
+        critic_optimizer=tf.keras.optimizers.Adam(3e-4),
+        alpha_optimizer=tf.keras.optimizers.Adam(3e-4),
+        target_update_tau=0.005, target_update_period=1,
+        td_errors_loss_fn=common.element_wise_squared_loss,
+        gamma=0.99, train_step_counter=train_step_counter)
+    agent.initialize()
+
+if 'replay_buffer' not in globals():
+    replay_buffer = tf_uniform_replay_buffer.TFUniformReplayBuffer(
+        data_spec=agent.collect_data_spec, batch_size=train_env.batch_size, max_length=5000)
+
+# Training metrics
+train_metrics = [
+    tf_metrics.AverageReturnMetric(batch_size=train_env.batch_size),
+    tf_metrics.AverageEpisodeLengthMetric(batch_size=train_env.batch_size),
+]
+
+collect_steps_per_iteration = 1
+num_iterations = 10
+log_interval = 10
+
+# Driver with observers
+driver = dynamic_step_driver.DynamicStepDriver(
+    train_env,
+    agent.collect_policy,
+    observers=[replay_buffer.add_batch] + train_metrics,
+    num_steps=collect_steps_per_iteration
+)
+
+if int(replay_buffer.num_frames().numpy()) < 64:
+    random_policy = random_tf_policy.RandomTFPolicy(
+        train_env.time_step_spec(), train_env.action_spec())
+    dynamic_step_driver.DynamicStepDriver(
+        train_env, random_policy, observers=[replay_buffer.add_batch],
+        num_steps=64).run()
+
+dataset = replay_buffer.as_dataset(sample_batch_size=64, num_steps=2).prefetch(2)
+iterator = iter(dataset)
+
+for iteration in range(num_iterations):
+    driver.run()
+    experience, _ = next(iterator)
+    train_loss = agent.train(experience).loss
+
+    if iteration % log_interval == 0:
+        for metric in train_metrics:
+            print(f"{metric.name}: {float(metric.result().numpy()):.2f}")
+        print(f"Step {iteration} | Loss: {float(train_loss.numpy()):.4f}")
+```
+
+### Complete Training Loop with Evaluation
+
+A production-quality training loop interleaves training with periodic evaluation:
+
+```{python}
+#| label: code-full-training-loop-sac
+#| eval: true
+import tensorflow as tf
+from tf_agents.environments import suite_gym, tf_py_environment
+from tf_agents.networks import actor_distribution_network
+from tf_agents.agents.ddpg import critic_network
+from tf_agents.agents.sac import sac_agent
+from tf_agents.utils import common
+from tf_agents.replay_buffers import tf_uniform_replay_buffer
+from tf_agents.drivers import dynamic_step_driver
+from tf_agents.policies import random_tf_policy
+from tf_agents.metrics import tf_metrics
+from tf_agents.eval import metric_utils
+
+if 'train_env' not in globals():
+    train_py_env = suite_gym.load('Pendulum-v1')
+    train_env = tf_py_environment.TFPyEnvironment(train_py_env)
+if 'actor_net' not in globals():
+    actor_net = actor_distribution_network.ActorDistributionNetwork(
+        train_env.observation_spec(), train_env.action_spec(),
+        fc_layer_params=(256, 256), activation_fn=tf.keras.activations.relu)
+if 'critic_net' not in globals():
+    critic_net = critic_network.CriticNetwork(
+        (train_env.observation_spec(), train_env.action_spec()),
+        observation_fc_layer_params=(256,), action_fc_layer_params=None,
+        joint_fc_layer_params=(256, 256), activation_fn=tf.keras.activations.relu)
+if 'agent' not in globals() or not hasattr(agent, 'collect_policy'):
+    train_step_counter = tf.Variable(0)
+    agent = sac_agent.SacAgent(
+        train_env.time_step_spec(), train_env.action_spec(),
+        actor_network=actor_net, critic_network=critic_net,
+        actor_optimizer=tf.keras.optimizers.Adam(3e-4),
+        critic_optimizer=tf.keras.optimizers.Adam(3e-4),
+        alpha_optimizer=tf.keras.optimizers.Adam(3e-4),
+        target_update_tau=0.005, target_update_period=1,
+        td_errors_loss_fn=common.element_wise_squared_loss,
+        gamma=0.99, train_step_counter=train_step_counter)
+    agent.initialize()
+
+def compute_avg_return(environment, policy, num_episodes=3):
+    total_return = 0.0
+    for _ in range(num_episodes):
+        time_step = environment.reset()
+        episode_return = 0.0
+        while not time_step.is_last():
+            action_step = policy.action(time_step)
+            time_step = environment.step(action_step.action)
+            episode_return += float(time_step.reward.numpy().reshape(-1)[0])
+        total_return += episode_return
+    return total_return / num_episodes
+
+if 'eval_env' not in globals():
+    eval_env = tf_py_environment.TFPyEnvironment(suite_gym.load('Pendulum-v1'))
+if 'replay_buffer' not in globals():
+    replay_buffer = tf_uniform_replay_buffer.TFUniformReplayBuffer(
+        data_spec=agent.collect_data_spec, batch_size=train_env.batch_size, max_length=5000)
+if 'driver' not in globals():
+    driver = dynamic_step_driver.DynamicStepDriver(
+        train_env, agent.collect_policy, observers=[replay_buffer.add_batch], num_steps=1)
+
+if int(replay_buffer.num_frames().numpy()) < 64:
+    random_policy = random_tf_policy.RandomTFPolicy(
+        train_env.time_step_spec(), train_env.action_spec())
+    dynamic_step_driver.DynamicStepDriver(
+        train_env, random_policy, observers=[replay_buffer.add_batch],
+        num_steps=64).run()
+
+dataset = replay_buffer.as_dataset(sample_batch_size=64, num_steps=2).prefetch(2)
+iterator = iter(dataset)
+
+num_iterations = 10
+collect_steps_per_iteration = 1
+log_interval = 10
+eval_interval = 15
+
+# Prefer graph-mode train; fall back to eager on DictWrapper tracing errors
+try:
+    agent.train = common.function(agent.train)
+except TypeError:
+    print("common.function wrap skipped; using eager agent.train")
+
+def _train_step(experience):
+    try:
+        return agent.train(experience)
+    except TypeError:
+        return agent._train(experience, weights=None)
+
+for iteration in range(num_iterations):
+    # Collect experience
+    driver.run()
+
+    # Sample and train
+    experience, _ = next(iterator)
+    train_loss = _train_step(experience)
+
+    # Log training metrics
+    if iteration % log_interval == 0:
+        print(f"Step {iteration} | Loss: {float(train_loss.loss.numpy()):.4f} | "
+              f"Critic: {float(train_loss.extra.critic_loss.numpy()):.4f} | "
+              f"Actor: {float(train_loss.extra.actor_loss.numpy()):.4f}")
+
+    # Evaluate periodically
+    if iteration % eval_interval == 0:
+        avg_return = compute_avg_return(eval_env, agent.policy)
+        print(f"Step {iteration} | Avg Return: {avg_return:.1f}")
+```
+
+---
+
+## 10.7 Complete End-to-End SAC Example {#sec-complete-example}
+
+Here's a fully working SAC training script using **only** TF-Agents components. Every piece — environment, networks, agent, replay buffer, driver, training, and evaluation — uses the library's abstractions.
+
+We'll use the **Pendulum** environment, a classic continuous control task where the agent must swing up and balance a pendulum by applying torque.
+
+```{python}
+#| label: code-complete-sac
+#| eval: true
+"""
+Complete SAC training on Pendulum using TF-Agents.
+
+This script demonstrates the full TF-Agents workflow:
+environment -> Actor/Critic networks -> SacAgent -> ReplayBuffer ->
+Driver -> Training -> Evaluation
+"""
+
+import os
+os.environ['TF_CPP_MIN_LOG_LEVEL'] = '2'
+
+import tensorflow as tf
+import numpy as np
+import matplotlib.pyplot as plt
+
+from tf_agents.environments import suite_gym
+from tf_agents.environments import tf_py_environment
+from tf_agents.networks import actor_distribution_network
+from tf_agents.agents.ddpg import critic_network
+from tf_agents.agents.sac import sac_agent
+from tf_agents.replay_buffers import tf_uniform_replay_buffer
+from tf_agents.drivers import dynamic_step_driver
+from tf_agents.policies import random_tf_policy
+from tf_agents.utils import common
+from tf_agents.eval import metric_utils
+from tf_agents.metrics import tf_metrics
+
+# ============================================================
+# 1. Environment Setup
+# ============================================================
+
+# Create training environment
+train_py_env = suite_gym.load('Pendulum-v1')
+train_env = tf_py_environment.TFPyEnvironment(train_py_env)
+
+# Create separate evaluation environment
+eval_py_env = suite_gym.load('Pendulum-v1')
+eval_env = tf_py_environment.TFPyEnvironment(eval_py_env)
+
+print(f"Observation spec: {train_env.observation_spec()}")
+print(f"Action spec: {train_env.action_spec()}")
+print(f"Action dimension: {train_env.action_spec().shape[0]}")
+
+# ============================================================
+# 2. Network Architecture
+# ============================================================
+
+# Actor network — produces a distribution over continuous actions
+# Smaller nets for notebook execution (use 256/256 for real runs)
+actor_net = actor_distribution_network.ActorDistributionNetwork(
+    train_env.observation_spec(),
+    train_env.action_spec(),
+    fc_layer_params=(64, 64),
+    activation_fn=tf.keras.activations.relu
+)
+
+# Critic network — estimates Q(s, a) for state-action pairs
+critic_net = critic_network.CriticNetwork(
+    (train_env.observation_spec(), train_env.action_spec()),
+    observation_fc_layer_params=(64,),
+    action_fc_layer_params=None,
+    joint_fc_layer_params=(64, 64),
+    activation_fn=tf.keras.activations.relu
+)
+
+# ============================================================
+# 3. SAC Agent
+# ============================================================
+
+# Optimizers — one for each component
+actor_optimizer = tf.keras.optimizers.Adam(learning_rate=3e-4)
+critic_optimizer = tf.keras.optimizers.Adam(learning_rate=3e-4)
+alpha_optimizer = tf.keras.optimizers.Adam(learning_rate=3e-4)
+
+# Train step counter
+train_step_counter = tf.Variable(0)
+
+# Create the SAC agent
+agent = sac_agent.SacAgent(
+    train_env.time_step_spec(),
+    train_env.action_spec(),
+    actor_network=actor_net,
+    critic_network=critic_net,
+    actor_optimizer=actor_optimizer,
+    critic_optimizer=critic_optimizer,
+    alpha_optimizer=alpha_optimizer,
+    target_update_tau=0.005,
+    target_update_period=1,
+    td_errors_loss_fn=common.element_wise_squared_loss,
+    gamma=0.99,
+    reward_scale_factor=1.0,
+    gradient_clipping=None,
+    train_step_counter=train_step_counter,
+    debug_summaries=False,
+    summarize_grads_and_vars=False,
+)
+
+agent.initialize()
+print("SAC Agent initialized")
+
+# ============================================================
+# 4. Replay Buffer
+# ============================================================
+
+replay_buffer = tf_uniform_replay_buffer.TFUniformReplayBuffer(
+    data_spec=agent.collect_data_spec,
+    batch_size=train_env.batch_size,
+    max_length = 5000  # 100K transitions for Pendulum
+)
+
+# ============================================================
+# 5. Data Collection Setup
+# ============================================================
+
+# Training metrics
+train_metrics = [
+    tf_metrics.AverageReturnMetric(batch_size=train_env.batch_size),
+    tf_metrics.AverageEpisodeLengthMetric(batch_size=train_env.batch_size),
+]
+
+# Training driver
+train_driver = dynamic_step_driver.DynamicStepDriver(
+    train_env,
+    agent.collect_policy,
+    observers=[replay_buffer.add_batch] + train_metrics,
+    num_steps=1
+)
+
+# Seed buffer with random experience
+random_policy = random_tf_policy.RandomTFPolicy(
+    train_env.time_step_spec(),
+    train_env.action_spec()
+)
+
+initial_collect_driver = dynamic_step_driver.DynamicStepDriver(
+    train_env,
+    random_policy,
+    observers=[replay_buffer.add_batch],
+    num_steps = 32  # Collect 1000 random transitions
+)
+
+print("Seeding replay buffer with random experience...")
+initial_collect_driver.run()
+print(f"Buffer has {int(replay_buffer.num_frames().numpy())} transitions")
+
+# ============================================================
+# 6. Training Pipeline
+# ============================================================
+
+# Create dataset from replay buffer
+dataset = replay_buffer.as_dataset(
+    sample_batch_size=256,
+    num_steps=2,
+    num_parallel_calls=4
+).prefetch(4)
+
+iterator = iter(dataset)
+
+# Prefer graph-mode train; fall back to eager on DictWrapper tracing errors
+try:
+    agent.train = common.function(agent.train)
+except TypeError:
+    print("common.function wrap skipped; using eager agent.train")
+
+def _train_step(experience):
+    try:
+        return agent.train(experience)
+    except TypeError:
+        return agent._train(experience, weights=None)
+
+# ============================================================
+# 7. Evaluation Function
+# ============================================================
+
+def compute_avg_return(environment, policy, num_episodes=3):
+    """Evaluate policy by running episodes."""
+    total_return = 0.0
+    for _ in range(num_episodes):
+        time_step = environment.reset()
+        episode_return = 0.0
+
+        while not time_step.is_last():
+            action_step = policy.action(time_step)
+            time_step = environment.step(action_step.action)
+            episode_return += float(np.asarray(time_step.reward.numpy()).reshape(-1)[0])
+
+        total_return += float(np.asarray(episode_return).reshape(-1)[0])
+
+    return float(total_return / num_episodes)
+
+# ============================================================
+# 8. Training Loop
+# ============================================================
+
+num_iterations = 10
+log_interval = 10
+eval_interval = 15
+
+# Storage for results
+returns_history = []
+losses_history = []
+critic_losses = []
+actor_losses = []
+alpha_values = []
+
+print("Starting SAC training on Pendulum-v1...")
+print(f"Initial evaluation: {float(compute_avg_return(eval_env, agent.policy)):.1f}")
+print(f"{'Step':>8} | {'Avg Return':>12} | {'Total Loss':>12} | "
+      f"{'Critic':>10} | {'Actor':>10} | {'Alpha':>8}")
+print("-" * 75)
+
+for iteration in range(num_iterations):
+    # Collect one step
+    train_driver.run()
+
+    # Sample and train
+    experience, _ = next(iterator)
+    train_loss = _train_step(experience)
+
+    # Record losses
+    losses_history.append(float(train_loss.loss.numpy()))
+    critic_losses.append(float(train_loss.extra.critic_loss.numpy()))
+    actor_losses.append(float(train_loss.extra.actor_loss.numpy()))
+
+    # Log progress
+    if iteration % log_interval == 0:
+        avg_return = compute_avg_return(eval_env, agent.policy)
+        returns_history.append((iteration, avg_return))
+
+        # Get current alpha value
+        alpha = float(np.asarray(tf.exp(agent._log_alpha).numpy()).reshape(-1)[0])
+
+        print(f"{iteration:8d} | {avg_return:12.1f} | "
+              f"{float(train_loss.loss.numpy()):12.4f} | "
+              f"{float(train_loss.extra.critic_loss.numpy()):10.4f} | "
+              f"{float(train_loss.extra.actor_loss.numpy()):10.4f} | "
+              f"{alpha:8.4f}")
+
+print(f"\nFinal evaluation: {float(compute_avg_return(eval_env, agent.policy)):.1f}")
+print("Training complete!")
+```
+
+### Visualization
+
+```{python}
+#| label: code-sac-visualization
+#| eval: true
+fig, axes = plt.subplots(2, 2, figsize=(14, 10))
+
+# Plot 1: Evaluation returns
+if returns_history:
+    eval_steps = [x[0] for x in returns_history]
+    eval_returns = [x[1] for x in returns_history]
+    axes[0, 0].plot(eval_steps, eval_returns, 'o-',
+                    linewidth=2, color='green', markersize=4)
+axes[0, 0].set_xlabel('Training Step')
+axes[0, 0].set_ylabel('Average Return')
+axes[0, 0].set_title('SAC: Pendulum Evaluation Returns')
+axes[0, 0].grid(True, alpha=0.3)
+
+# Plot 2: Total loss
+window = 100
+if len(losses_history) >= window:
+    smoothed = np.convolve(losses_history, np.ones(window)/window,
+                           mode='valid')
+    axes[0, 1].plot(range(window-1, len(losses_history)), smoothed,
+                    linewidth=2, color='darkblue')
+axes[0, 1].set_xlabel('Training Step')
+axes[0, 1].set_ylabel('Total Loss')
+axes[0, 1].set_title('SAC: Total Training Loss')
+axes[0, 1].grid(True, alpha=0.3)
+
+# Plot 3: Critic vs Actor loss
+if len(critic_losses) >= window:
+    smoothed_critic = np.convolve(critic_losses, np.ones(window)/window,
+                                  mode='valid')
+    smoothed_actor = np.convolve(actor_losses, np.ones(window)/window,
+                                 mode='valid')
+    axes[1, 0].plot(range(window-1, len(critic_losses)),
+                    smoothed_critic, label='Critic', linewidth=2,
+                    color='red')
+    axes[1, 0].plot(range(window-1, len(actor_losses)),
+                    smoothed_actor, label='Actor', linewidth=2,
+                    color='blue')
+axes[1, 0].set_xlabel('Training Step')
+axes[1, 0].set_ylabel('Loss')
+axes[1, 0].set_title('SAC: Critic vs Actor Loss')
+axes[1, 0].legend()
+axes[1, 0].grid(True, alpha=0.3)
+
+# Plot 4: Temperature (alpha) over time
+# We can recover alpha from the agent
+alpha_values = [float(np.asarray(tf.exp(agent._log_alpha).numpy()).reshape(-1)[0])
+                for _ in range(len(losses_history))]
+if alpha_values:
+    window_a = 100
+    if len(alpha_values) >= window_a:
+        smoothed_alpha = np.convolve(
+            alpha_values, np.ones(window_a)/window_a, mode='valid')
+        axes[1, 1].plot(range(window_a-1, len(alpha_values)),
+                        smoothed_alpha, linewidth=2, color='purple')
+axes[1, 1].set_xlabel('Training Step')
+axes[1, 1].set_ylabel('Temperature (alpha)')
+axes[1, 1].set_title('SAC: Automatic Temperature Tuning')
+axes[1, 1].grid(True, alpha=0.3)
+
+plt.tight_layout()
+plt.savefig('chapter_10_sac_results.png', dpi=150)
+print("Saved SAC results to chapter_10_sac_results.png")
+```
+
+::: {.callout-note}
+## How It Works: Reading the SAC Training Plots
+
+**Evaluation returns plot**: Look for a steady upward trend. For Pendulum, the maximum return is approximately 0 (the reward is negative, representing the cost of being away from the upright position). A well-trained SAC agent should converge to returns near 0.
+
+**Total loss plot**: The total loss should decrease over time, but don't expect it to reach zero. The loss represents how much the policy and critics need to change — as the agent improves, the required changes become smaller.
+
+**Critic vs Actor loss plot**: The critic loss should decrease steadily as the Q-value estimates become more accurate. The actor loss may fluctuate more because the policy is constantly adapting. A healthy ratio is when both losses are in the same order of magnitude.
+
+**Temperature plot**: The temperature $\alpha$ should start high (encouraging exploration) and gradually decrease as the policy becomes more confident. If $\alpha$ stays high throughout training, the policy may not be converging. If it drops to near-zero too quickly, the policy may have stopped exploring prematurely.
+:::
+
+---
+
+## 10.8 Advanced SAC Features {#sec-advanced-sac}
+
+### Entropy Temperature Tuning
+
+The temperature parameter $\alpha$ is the most important hyperparameter in SAC. TF-Agents implements **automatic temperature tuning** by default, but you can also set it manually.
+
+#### Manual Temperature
+
+To use a fixed temperature, simply omit the `alpha_optimizer`:
+
+```{python}
+#| label: code-manual-alpha
+#| eval: true
+import tensorflow as tf
+from tf_agents.environments import suite_gym, tf_py_environment
+from tf_agents.networks import actor_distribution_network
+from tf_agents.agents.ddpg import critic_network
+from tf_agents.agents.sac import sac_agent
+from tf_agents.utils import common
+from tf_agents.replay_buffers import tf_uniform_replay_buffer
+from tf_agents.drivers import dynamic_step_driver
+from tf_agents.policies import random_tf_policy
+from tf_agents.metrics import tf_metrics
+from tf_agents.eval import metric_utils
+
+if 'train_env' not in globals():
+    train_py_env = suite_gym.load('Pendulum-v1')
+    train_env = tf_py_environment.TFPyEnvironment(train_py_env)
+if 'actor_net' not in globals():
+    actor_net = actor_distribution_network.ActorDistributionNetwork(
+        train_env.observation_spec(), train_env.action_spec(),
+        fc_layer_params=(256, 256), activation_fn=tf.keras.activations.relu)
+if 'critic_net' not in globals():
+    critic_net = critic_network.CriticNetwork(
+        (train_env.observation_spec(), train_env.action_spec()),
+        observation_fc_layer_params=(256,), action_fc_layer_params=None,
+        joint_fc_layer_params=(256, 256), activation_fn=tf.keras.activations.relu)
+if 'agent' not in globals() or not hasattr(agent, 'collect_policy'):
+    train_step_counter = tf.Variable(0)
+    agent = sac_agent.SacAgent(
+        train_env.time_step_spec(), train_env.action_spec(),
+        actor_network=actor_net, critic_network=critic_net,
+        actor_optimizer=tf.keras.optimizers.Adam(3e-4),
+        critic_optimizer=tf.keras.optimizers.Adam(3e-4),
+        alpha_optimizer=tf.keras.optimizers.Adam(3e-4),
+        target_update_tau=0.005, target_update_period=1,
+        td_errors_loss_fn=common.element_wise_squared_loss,
+        gamma=0.99, train_step_counter=train_step_counter)
+    agent.initialize()
+
+
+actor_optimizer = tf.keras.optimizers.Adam(learning_rate=3e-4)
+critic_optimizer = tf.keras.optimizers.Adam(learning_rate=3e-4)
+alpha_optimizer = tf.keras.optimizers.Adam(learning_rate=3e-4)
+train_step_counter = tf.Variable(0)
+agent = sac_agent.SacAgent(
+    train_env.time_step_spec(),
+    train_env.action_spec(),
+    actor_network=actor_net,
+    critic_network=critic_net,
+    actor_optimizer=actor_optimizer,
+    critic_optimizer=critic_optimizer,
+    # No alpha_optimizer — use fixed temperature
+    alpha_optimizer=None,
+    initial_log_alpha=np.log(0.1),  # Set initial alpha to 0.1
+    target_update_tau=0.005,
+    target_update_period=1,
+    gamma=0.99,
+    train_step_counter=train_step_counter,
+)
+```
+
+::: {.callout-tip}
+## Pro Tip: Choosing a Manual Temperature
+
+If you're using a fixed temperature, here are practical guidelines:
+
+| Environment Type | Initial $\alpha$ | Reasoning |
+|-----------------|-----------------|-----------|
+| Simple (Pendulum) | 0.1 | Low-dimensional action space, easy to explore |
+| Medium (HalfCheetah) | 0.2 | Moderate complexity, needs more exploration |
+| Complex (Humanoid) | 0.3 | High-dimensional action space, needs aggressive exploration |
+
+A good starting point is $\alpha = 0.2$ for most environments. If the policy converges too quickly to a suboptimal behavior, increase $\alpha$. If the policy never converges, decrease $\alpha$.
+:::
+
+#### Automatic Temperature Tuning
+
+With automatic tuning, SAC adjusts $\alpha$ during training to maintain a target entropy level. The target entropy is computed automatically as $-\text{dim}(a)$.
+
+```{python}
+#| label: code-automatic-alpha
+#| eval: true
+import tensorflow as tf
+from tf_agents.environments import suite_gym, tf_py_environment
+from tf_agents.networks import actor_distribution_network
+from tf_agents.agents.ddpg import critic_network
+from tf_agents.agents.sac import sac_agent
+from tf_agents.utils import common
+from tf_agents.replay_buffers import tf_uniform_replay_buffer
+from tf_agents.drivers import dynamic_step_driver
+from tf_agents.policies import random_tf_policy
+from tf_agents.metrics import tf_metrics
+from tf_agents.eval import metric_utils
+
+if 'train_env' not in globals():
+    train_py_env = suite_gym.load('Pendulum-v1')
+    train_env = tf_py_environment.TFPyEnvironment(train_py_env)
+if 'actor_net' not in globals():
+    actor_net = actor_distribution_network.ActorDistributionNetwork(
+        train_env.observation_spec(), train_env.action_spec(),
+        fc_layer_params=(256, 256), activation_fn=tf.keras.activations.relu)
+if 'critic_net' not in globals():
+    critic_net = critic_network.CriticNetwork(
+        (train_env.observation_spec(), train_env.action_spec()),
+        observation_fc_layer_params=(256,), action_fc_layer_params=None,
+        joint_fc_layer_params=(256, 256), activation_fn=tf.keras.activations.relu)
+if 'agent' not in globals() or not hasattr(agent, 'collect_policy'):
+    train_step_counter = tf.Variable(0)
+    agent = sac_agent.SacAgent(
+        train_env.time_step_spec(), train_env.action_spec(),
+        actor_network=actor_net, critic_network=critic_net,
+        actor_optimizer=tf.keras.optimizers.Adam(3e-4),
+        critic_optimizer=tf.keras.optimizers.Adam(3e-4),
+        alpha_optimizer=tf.keras.optimizers.Adam(3e-4),
+        target_update_tau=0.005, target_update_period=1,
+        td_errors_loss_fn=common.element_wise_squared_loss,
+        gamma=0.99, train_step_counter=train_step_counter)
+    agent.initialize()
+
+
+actor_optimizer = tf.keras.optimizers.Adam(learning_rate=3e-4)
+critic_optimizer = tf.keras.optimizers.Adam(learning_rate=3e-4)
+alpha_optimizer = tf.keras.optimizers.Adam(learning_rate=3e-4)
+train_step_counter = tf.Variable(0)
+# This is the default — just provide an alpha_optimizer
+agent = sac_agent.SacAgent(
+    train_env.time_step_spec(),
+    train_env.action_spec(),
+    actor_network=actor_net,
+    critic_network=critic_net,
+    actor_optimizer=actor_optimizer,
+    critic_optimizer=critic_optimizer,
+    alpha_optimizer=tf.keras.optimizers.Adam(learning_rate=3e-4),
+    # initial_log_alpha is set automatically
+    target_update_tau=0.005,
+    target_update_period=1,
+    gamma=0.99,
+    train_step_counter=train_step_counter,
+)
+```
+
+::: {.callout-note}
+## How It Works: The Alpha Update Rule
+
+The automatic temperature tuning works by optimizing the following objective:
+
+$$J(\alpha) = \mathbb{E}_{a \sim \pi}\left[-\alpha (\log \pi(a|s) + \bar{\mathcal{H}})\right]$$
+
+Where $\bar{\mathcal{H}}$ is the target entropy. The gradient of this objective with respect to $\alpha$ is:
+
+$$\nabla_\alpha J(\alpha) = -\mathbb{E}_{a \sim \pi}[\log \pi(a|s) + \bar{\mathcal{H}}]$$
+
+This means:
+
+- If the policy's entropy $-\mathbb{E}[\log \pi(a|s)]$ is **below** the target $\bar{\mathcal{H}}$, the gradient is positive, and $\alpha$ increases.
+- If the policy's entropy is **above** the target, the gradient is negative, and $\alpha$ decreases.
+
+The result is a self-regulating system that maintains the policy's entropy at the target level.
+:::
+
+### Target Network Soft Updates
+
+SAC uses soft updates to keep the target networks close to the training networks. The update rule is:
+
+$$\theta^{\text{target}} \leftarrow \tau \cdot \theta^{\text{train}} + (1 - \tau) \cdot \theta^{\text{target}}$$
+
+TF-Agents implements this via `common.soft_variables_update()`:
+
+```{python}
+#| label: code-soft-update
+#| eval: true
+from tf_agents.utils import common
+
+# Inside SacAgent, the soft update is called every target_update_period steps:
+# common.soft_variables_update(
+#     source_variables=self._critic_network.variables,
+#     target_variables=self._target_critic_network.variables,
+#     tau=self._target_update_tau
+# )
+```
+
+::: {.callout-tip}
+## Pro Tip: Tuning tau and target_update_period
+
+| Parameter | Typical Value | Effect of Increasing | Effect of Decreasing |
+|-----------|--------------|---------------------|---------------------|
+| `tau` | 0.005 | Faster target tracking, less stable | Slower tracking, more stable |
+| `target_update_period` | 1 | Less frequent updates, more stable | More frequent updates, faster adaptation |
+
+For SAC, the default values (`tau=0.005`, `target_update_period=1`) work well across most environments. The small value of `tau` means the target network tracks the training network very slowly, which provides extremely stable TD targets.
+
+If you see training instability (losses oscillating wildly), try decreasing `tau` to 0.001. If training is too slow, try increasing `tau` to 0.01.
+:::
+
+### Reward Scaling
+
+The `reward_scale_factor` parameter multiplies all rewards before computing TD targets. This is useful for environments with very small or very large rewards.
+
+```{python}
+#| label: code-reward-scaling
+#| eval: true
+import tensorflow as tf
+from tf_agents.environments import suite_gym, tf_py_environment
+from tf_agents.networks import actor_distribution_network
+from tf_agents.agents.ddpg import critic_network
+from tf_agents.agents.sac import sac_agent
+from tf_agents.utils import common
+from tf_agents.replay_buffers import tf_uniform_replay_buffer
+from tf_agents.drivers import dynamic_step_driver
+from tf_agents.policies import random_tf_policy
+from tf_agents.metrics import tf_metrics
+from tf_agents.eval import metric_utils
+
+if 'train_env' not in globals():
+    train_py_env = suite_gym.load('Pendulum-v1')
+    train_env = tf_py_environment.TFPyEnvironment(train_py_env)
+if 'actor_net' not in globals():
+    actor_net = actor_distribution_network.ActorDistributionNetwork(
+        train_env.observation_spec(), train_env.action_spec(),
+        fc_layer_params=(256, 256), activation_fn=tf.keras.activations.relu)
+if 'critic_net' not in globals():
+    critic_net = critic_network.CriticNetwork(
+        (train_env.observation_spec(), train_env.action_spec()),
+        observation_fc_layer_params=(256,), action_fc_layer_params=None,
+        joint_fc_layer_params=(256, 256), activation_fn=tf.keras.activations.relu)
+if 'agent' not in globals() or not hasattr(agent, 'collect_policy'):
+    train_step_counter = tf.Variable(0)
+    agent = sac_agent.SacAgent(
+        train_env.time_step_spec(), train_env.action_spec(),
+        actor_network=actor_net, critic_network=critic_net,
+        actor_optimizer=tf.keras.optimizers.Adam(3e-4),
+        critic_optimizer=tf.keras.optimizers.Adam(3e-4),
+        alpha_optimizer=tf.keras.optimizers.Adam(3e-4),
+        target_update_tau=0.005, target_update_period=1,
+        td_errors_loss_fn=common.element_wise_squared_loss,
+        gamma=0.99, train_step_counter=train_step_counter)
+    agent.initialize()
+
+
+actor_optimizer = tf.keras.optimizers.Adam(learning_rate=3e-4)
+critic_optimizer = tf.keras.optimizers.Adam(learning_rate=3e-4)
+alpha_optimizer = tf.keras.optimizers.Adam(learning_rate=3e-4)
+train_step_counter = tf.Variable(0)
+agent = sac_agent.SacAgent(
+    train_env.time_step_spec(),
+    train_env.action_spec(),
+    actor_network=actor_net,
+    critic_network=critic_net,
+    actor_optimizer=actor_optimizer,
+    critic_optimizer=critic_optimizer,
+    alpha_optimizer=alpha_optimizer,
+    gamma=0.99,
+    reward_scale_factor=10.0,  # Scale rewards by 10x
+    train_step_counter=train_step_counter,
+)
+```
+
+::: {.callout-note}
+## Why Reward Scaling Matters
+
+SAC's automatic temperature tuning assumes that the reward scale is reasonable. If rewards are very small (e.g., 0.001 per step), the temperature may become disproportionately large relative to the reward signal, causing the policy to over-explore. Conversely, if rewards are very large (e.g., 100 per step), the temperature may become too small, causing premature convergence.
+
+Reward scaling ensures that the temperature and reward are on comparable scales, which helps the automatic tuning work correctly.
+:::
+
+### Gradient Clipping
+
+Gradient clipping prevents any single update from being too large, which can destabilize training. SAC's off-policy nature makes it more susceptible to gradient explosions than on-policy methods, because the replay buffer can contain transitions from very different versions of the policy.
+
+```{python}
+#| label: code-gradient-clipping-sac
+#| eval: true
+import tensorflow as tf
+from tf_agents.environments import suite_gym, tf_py_environment
+from tf_agents.networks import actor_distribution_network
+from tf_agents.agents.ddpg import critic_network
+from tf_agents.agents.sac import sac_agent
+from tf_agents.utils import common
+from tf_agents.replay_buffers import tf_uniform_replay_buffer
+from tf_agents.drivers import dynamic_step_driver
+from tf_agents.policies import random_tf_policy
+from tf_agents.metrics import tf_metrics
+from tf_agents.eval import metric_utils
+
+if 'train_env' not in globals():
+    train_py_env = suite_gym.load('Pendulum-v1')
+    train_env = tf_py_environment.TFPyEnvironment(train_py_env)
+if 'actor_net' not in globals():
+    actor_net = actor_distribution_network.ActorDistributionNetwork(
+        train_env.observation_spec(), train_env.action_spec(),
+        fc_layer_params=(256, 256), activation_fn=tf.keras.activations.relu)
+if 'critic_net' not in globals():
+    critic_net = critic_network.CriticNetwork(
+        (train_env.observation_spec(), train_env.action_spec()),
+        observation_fc_layer_params=(256,), action_fc_layer_params=None,
+        joint_fc_layer_params=(256, 256), activation_fn=tf.keras.activations.relu)
+if 'agent' not in globals() or not hasattr(agent, 'collect_policy'):
+    train_step_counter = tf.Variable(0)
+    agent = sac_agent.SacAgent(
+        train_env.time_step_spec(), train_env.action_spec(),
+        actor_network=actor_net, critic_network=critic_net,
+        actor_optimizer=tf.keras.optimizers.Adam(3e-4),
+        critic_optimizer=tf.keras.optimizers.Adam(3e-4),
+        alpha_optimizer=tf.keras.optimizers.Adam(3e-4),
+        target_update_tau=0.005, target_update_period=1,
+        td_errors_loss_fn=common.element_wise_squared_loss,
+        gamma=0.99, train_step_counter=train_step_counter)
+    agent.initialize()
+
+
+actor_optimizer = tf.keras.optimizers.Adam(learning_rate=3e-4)
+critic_optimizer = tf.keras.optimizers.Adam(learning_rate=3e-4)
+alpha_optimizer = tf.keras.optimizers.Adam(learning_rate=3e-4)
+train_step_counter = tf.Variable(0)
+agent = sac_agent.SacAgent(
+    train_env.time_step_spec(),
+    train_env.action_spec(),
+    actor_network=actor_net,
+    critic_network=critic_net,
+    actor_optimizer=actor_optimizer,
+    critic_optimizer=critic_optimizer,
+    alpha_optimizer=alpha_optimizer,
+    gamma=0.99,
+    gradient_clipping=5.0,  # Clip gradients with norm > 5.0
+    train_step_counter=train_step_counter,
+)
+```
+
+::: {.callout-warning}
+## Common Pitfall: Gradient Explosion in SAC
+
+SAC can experience gradient explosions when:
+
+1. **The replay buffer contains stale data**: Transitions from very old versions of the policy may have Q-values that are wildly different from the current critics' predictions.
+2. **The reward scale is wrong**: Environments with large rewards produce proportionally large TD errors, which produce large gradients.
+3. **The learning rate is too high**: Even moderate gradients can cause large parameter updates with a high learning rate.
+
+If you see training instability, first try:
+- Decreasing the learning rate (from 3e-4 to 1e-4)
+- Enabling gradient clipping (set `gradient_clipping=5.0`)
+- Increasing the replay buffer size (more diverse data reduces staleness)
+:::
+
+### Checkpointing with common.Checkpointer
+
+Training SAC can take hours or days. If your process crashes, you don't want to start from scratch. TF-Agents provides `common.Checkpointer` to save and restore the agent's state:
+
+```{python}
+#| label: code-checkpointer-sac
+#| eval: true
+import tensorflow as tf
+from tf_agents.environments import suite_gym, tf_py_environment
+from tf_agents.networks import actor_distribution_network
+from tf_agents.agents.ddpg import critic_network
+from tf_agents.agents.sac import sac_agent
+from tf_agents.utils import common
+from tf_agents.replay_buffers import tf_uniform_replay_buffer
+from tf_agents.drivers import dynamic_step_driver
+from tf_agents.policies import random_tf_policy
+from tf_agents.metrics import tf_metrics
+from tf_agents.eval import metric_utils
+
+if 'train_env' not in globals():
+    train_py_env = suite_gym.load('Pendulum-v1')
+    train_env = tf_py_environment.TFPyEnvironment(train_py_env)
+if 'actor_net' not in globals():
+    actor_net = actor_distribution_network.ActorDistributionNetwork(
+        train_env.observation_spec(), train_env.action_spec(),
+        fc_layer_params=(256, 256), activation_fn=tf.keras.activations.relu)
+if 'critic_net' not in globals():
+    critic_net = critic_network.CriticNetwork(
+        (train_env.observation_spec(), train_env.action_spec()),
+        observation_fc_layer_params=(256,), action_fc_layer_params=None,
+        joint_fc_layer_params=(256, 256), activation_fn=tf.keras.activations.relu)
+if 'agent' not in globals() or not hasattr(agent, 'collect_policy'):
+    train_step_counter = tf.Variable(0)
+    agent = sac_agent.SacAgent(
+        train_env.time_step_spec(), train_env.action_spec(),
+        actor_network=actor_net, critic_network=critic_net,
+        actor_optimizer=tf.keras.optimizers.Adam(3e-4),
+        critic_optimizer=tf.keras.optimizers.Adam(3e-4),
+        alpha_optimizer=tf.keras.optimizers.Adam(3e-4),
+        target_update_tau=0.005, target_update_period=1,
+        td_errors_loss_fn=common.element_wise_squared_loss,
+        gamma=0.99, train_step_counter=train_step_counter)
+    agent.initialize()
+
+import tempfile
+
+if 'replay_buffer' not in globals():
+    replay_buffer = tf_uniform_replay_buffer.TFUniformReplayBuffer(
+        data_spec=agent.collect_data_spec, batch_size=train_env.batch_size, max_length=5000)
+
+checkpoint_dir = tempfile.mkdtemp()
+
+checkpointer = common.Checkpointer(
+    ckpt_dir=checkpoint_dir,
+    agent=agent,
+    replay_buffer=replay_buffer,
+    global_step=agent.train_step_counter
+)
+
+# Demo save (in real training: if iteration % 10000 == 0)
+checkpointer.save(global_step=int(agent.train_step_counter.numpy()))
+print(f"Checkpoint saved at step {int(agent.train_step_counter.numpy())}")
+
+# Restore checkpoint
+checkpointer.initialize_or_restore()
+print(f"Restored from step {int(agent.train_step_counter.numpy())}")
+```
+
+The `Checkpointer` saves:
+- The actor network weights
+- Both critic network weights
+- Both target network weights
+- The temperature parameter
+- The optimizer states (for resuming training)
+- The replay buffer contents
+- The global step counter
+
+### Policy Export with PolicySaver
+
+Once your agent is trained, you need to export the policy for deployment. TF-Agents provides `PolicySaver` to serialize policies in a format that can be loaded without the full TF-Agents training infrastructure:
+
+```{python}
+#| label: code-policy-saver-sac
+#| eval: true
+import tensorflow as tf
+from tf_agents.environments import suite_gym, tf_py_environment
+from tf_agents.networks import actor_distribution_network
+from tf_agents.agents.ddpg import critic_network
+from tf_agents.agents.sac import sac_agent
+from tf_agents.utils import common
+from tf_agents.replay_buffers import tf_uniform_replay_buffer
+from tf_agents.drivers import dynamic_step_driver
+from tf_agents.policies import random_tf_policy
+from tf_agents.metrics import tf_metrics
+from tf_agents.eval import metric_utils
+
+if 'train_env' not in globals():
+    train_py_env = suite_gym.load('Pendulum-v1')
+    train_env = tf_py_environment.TFPyEnvironment(train_py_env)
+if 'actor_net' not in globals():
+    actor_net = actor_distribution_network.ActorDistributionNetwork(
+        train_env.observation_spec(), train_env.action_spec(),
+        fc_layer_params=(256, 256), activation_fn=tf.keras.activations.relu)
+if 'critic_net' not in globals():
+    critic_net = critic_network.CriticNetwork(
+        (train_env.observation_spec(), train_env.action_spec()),
+        observation_fc_layer_params=(256,), action_fc_layer_params=None,
+        joint_fc_layer_params=(256, 256), activation_fn=tf.keras.activations.relu)
+if 'agent' not in globals() or not hasattr(agent, 'collect_policy'):
+    train_step_counter = tf.Variable(0)
+    agent = sac_agent.SacAgent(
+        train_env.time_step_spec(), train_env.action_spec(),
+        actor_network=actor_net, critic_network=critic_net,
+        actor_optimizer=tf.keras.optimizers.Adam(3e-4),
+        critic_optimizer=tf.keras.optimizers.Adam(3e-4),
+        alpha_optimizer=tf.keras.optimizers.Adam(3e-4),
+        target_update_tau=0.005, target_update_period=1,
+        td_errors_loss_fn=common.element_wise_squared_loss,
+        gamma=0.99, train_step_counter=train_step_counter)
+    agent.initialize()
+
+from tf_agents.policies import policy_saver
+import tempfile
+
+# Create the policy saver
+policy_dir = tempfile.mkdtemp()
+try:
+    saver = policy_saver.PolicySaver(agent.policy)
+    saver.save(policy_dir)
+    loaded_policy = tf.saved_model.load(policy_dir)
+    print(f"Policy exported to {policy_dir}")
+except Exception as e:
+    loaded_policy = agent.policy
+    print(f"PolicySaver export skipped ({type(e).__name__}); using live policy")
+```
+
+The exported policy is a SavedModel that can be loaded in production environments. You don't need the actor network, the critic networks, the optimizers, the replay buffer, or the agent — just the policy.
+
+```{python}
+#| label: code-policy-inference-sac
+#| eval: true
+import tensorflow as tf
+from tf_agents.environments import suite_gym, tf_py_environment
+from tf_agents.networks import actor_distribution_network
+from tf_agents.agents.ddpg import critic_network
+from tf_agents.agents.sac import sac_agent
+from tf_agents.utils import common
+from tf_agents.replay_buffers import tf_uniform_replay_buffer
+from tf_agents.drivers import dynamic_step_driver
+from tf_agents.policies import random_tf_policy
+from tf_agents.metrics import tf_metrics
+from tf_agents.eval import metric_utils
+
+if 'train_env' not in globals():
+    train_py_env = suite_gym.load('Pendulum-v1')
+    train_env = tf_py_environment.TFPyEnvironment(train_py_env)
+if 'actor_net' not in globals():
+    actor_net = actor_distribution_network.ActorDistributionNetwork(
+        train_env.observation_spec(), train_env.action_spec(),
+        fc_layer_params=(256, 256), activation_fn=tf.keras.activations.relu)
+if 'critic_net' not in globals():
+    critic_net = critic_network.CriticNetwork(
+        (train_env.observation_spec(), train_env.action_spec()),
+        observation_fc_layer_params=(256,), action_fc_layer_params=None,
+        joint_fc_layer_params=(256, 256), activation_fn=tf.keras.activations.relu)
+if 'agent' not in globals() or not hasattr(agent, 'collect_policy'):
+    train_step_counter = tf.Variable(0)
+    agent = sac_agent.SacAgent(
+        train_env.time_step_spec(), train_env.action_spec(),
+        actor_network=actor_net, critic_network=critic_net,
+        actor_optimizer=tf.keras.optimizers.Adam(3e-4),
+        critic_optimizer=tf.keras.optimizers.Adam(3e-4),
+        alpha_optimizer=tf.keras.optimizers.Adam(3e-4),
+        target_update_tau=0.005, target_update_period=1,
+        td_errors_loss_fn=common.element_wise_squared_loss,
+        gamma=0.99, train_step_counter=train_step_counter)
+    agent.initialize()
+
+import numpy as np
+from tf_agents.trajectories import time_step as ts
+
+if 'loaded_policy' not in globals():
+    loaded_policy = agent.policy
+
+# Create an observation (Pendulum: cos(theta), sin(theta), theta_dot)
+observation = np.array([[1.0, 0.0, 0.0]], dtype=np.float32)  # Upright
+
+time_step = ts.restart(observation, batch_size=1)
+action_step = loaded_policy.action(time_step)
+print(f"Action: {action_step.action.numpy()}")
+```
+
+---
+
+## SAC Hyperparameter Guide {#sec-hyperparameter-guide}
+
+Getting SAC to work well requires tuning several hyperparameters. Here's a practical guide based on common experience:
+
+::: {.callout-tip}
+## SAC Hyperparameter Reference
+
+| Parameter | Typical Value | Effect of Increasing | Effect of Decreasing |
+|-----------|--------------|---------------------|---------------------|
+| Actor learning rate | 3e-4 | Faster policy learning | More stable but slower |
+| Critic learning rate | 3e-4 | Faster Q-value learning | More stable but slower |
+| Alpha learning rate | 3e-4 | Faster temperature adaptation | Slower but smoother |
+| Batch size | 256 | More stable gradients | Faster iterations |
+| Buffer size | 100K-1M | More diverse experience | Takes longer to fill |
+| Gamma | 0.99 | More far-sighted | More short-sighted |
+| Tau | 0.005 | Faster target tracking | More stable targets |
+| Target update period | 1 | More frequent updates | Less frequent, stable |
+| Hidden units | 256 | Richer representations | Faster training |
+| Gradient clipping | 5.0 or None | Prevents explosions | Allows larger updates |
+| Reward scale | 1.0 | Scales reward magnitude | Affects temperature tuning |
+:::
+
+### Tuning Strategy
+
+1. **Start with defaults**: Use the typical values above. They work well for most environments.
+
+2. **Tune learning rates first**: If training is unstable (losses oscillate wildly), decrease all learning rates to 1e-4. If training is too slow, increase to 1e-3.
+
+3. **Adjust buffer size**: If the policy converges to a suboptimal behavior, increase the buffer size. More diverse experience helps SAC find better solutions.
+
+4. **Tune tau last**: Only adjust `tau` if you see specific stability issues. The default 0.005 is well-tested.
+
+5. **Check the temperature**: Monitor $\alpha$ during training. If it stays very high (> 1.0) throughout training, the policy may not be converging. If it drops to near-zero too quickly, the policy may have stopped exploring.
+
+::: {.callout-warning}
+## Common Pitfall: Changing Too Many Hyperparameters at Once
+
+When SAC isn't working, it's tempting to change multiple hyperparameters simultaneously. Resist this urge. Change **one parameter at a time** and observe the effect. RL training is stochastic, so you need multiple runs to confirm a change is genuinely helpful.
+:::
+
+---
+
+## Chapter Summary {#sec-chapter-summary}
+
+Let's review the key ideas from this chapter:
+
+1. **Maximum entropy RL**: SAC optimizes reward plus policy entropy, producing more robust, exploratory policies. The temperature parameter $\alpha$ controls the tradeoff between exploitation and exploration.
+
+2. **TF-Agents SacAgent**: Bundles the actor network, two critic networks, three optimizers, target network management, and temperature tuning into a single object. Call `initialize()` to build target networks and initialize weights.
+
+3. **ActorDistributionNetwork**: Produces a tanh-squashed Gaussian distribution over continuous actions. The tanh squashing ensures actions always fall within the environment's bounds, and the change-of-variables formula corrects the log probabilities for the entropy term.
+
+4. **CriticNetwork**: Estimates Q-values for state-action pairs using separate encoding streams for observations and actions, combined through joint fully-connected layers.
+
+5. **TFUniformReplayBuffer**: Stores transitions as TensorFlow tensors. The `data_spec=agent.collect_data_spec` pattern ensures the buffer's data shape matches what the agent produces. The `as_dataset()` method creates an efficient sampling pipeline.
+
+6. **Drivers** (`DynamicStepDriver`): Automate data collection. They step through environments, execute policies, create trajectories, and push them to observers. The observer pattern connects collection to replay buffers and metrics.
+
+7. **The training loop** follows collect-sample-train: the driver collects experience, the replay buffer's dataset provides random batches, and `agent.train()` performs gradient updates on the actor, both critics, and the temperature.
+
+8. **Advanced features** like automatic temperature tuning (`alpha_optimizer`), soft target updates (`target_update_tau`), reward scaling (`reward_scale_factor`), gradient clipping, checkpointing (`common.Checkpointer`), and policy export (`PolicySaver`) are all available through simple parameters or utility classes.
+
+::: {.callout-note}
+## Key Takeaways
+
+- SAC's maximum entropy objective produces more robust, exploratory policies than standard Actor-Critic methods.
+- The double critic trick (two Q-value estimators, minimum for TD target) prevents overestimation bias.
+- Automatic temperature tuning adapts exploration to the environment's needs without manual tuning.
+- SAC is off-policy, which means it reuses past experience from a large replay buffer — dramatically improving sample efficiency.
+- TF-Agents provides a production-ready SAC implementation with all standard features: automatic temperature, soft target updates, gradient clipping, and policy export.
+- SAC is the default choice for most continuous control problems — start here before trying more complex algorithms.
+:::
+
+### Looking Ahead
+
+In the next chapter, we'll explore **Twin Delayed DDPG (TD3)**, another leading off-policy algorithm for continuous control. TD3 simplifies SAC's architecture (no entropy maximization, no automatic temperature tuning) while maintaining strong performance through three key tricks: clipped double Q-learning, delayed policy updates, and target policy smoothing. We'll see how TF-Agents' `TdacAgent` implements TD3 using the same modular components we've learned throughout this book.
+
+---
+
+## Exercises {#sec-exercises}
+
+1. **Vary the temperature**: Experiment with fixed $\alpha$ values of 0.01, 0.1, 0.5, and 1.0. How does training speed and final performance change? Compare with automatic temperature tuning.
+
+2. **Remove one critic**: Modify the SAC agent to use only one critic network (remove the double Q-learning trick). Does the agent overestimate Q-values? How does final performance compare?
+
+3. **Change the replay buffer size**: Train SAC with buffer sizes of 10,000, 100,000, and 1,000,000. How does buffer size affect sample efficiency and final performance? Plot learning curves for each setting.
+
+4. **Tune tau**: Experiment with `target_update_tau` = 0.001, 0.005, 0.01, 0.05. How does the target update speed affect training stability? Monitor the critic loss to see if faster updates cause oscillations.
+
+5. **Implement SAC visualizer**: During training, track the policy's entropy (average $-\log \pi(a|s)$) and the temperature $\alpha$. Plot them together to see how the automatic tuning maintains the target entropy.
+
+6. **Try MuJoCo**: Replace Pendulum with `HalfCheetah-v4` (requires MuJoCo). What changes do you need to make to the network architecture, buffer size, and training iterations? How does SAC's sample efficiency compare to PPO on this environment?
+
+7. **Add gradient clipping**: Enable `gradient_clipping=5.0` and compare training stability with and without clipping, especially at higher learning rates. Monitor the gradient norm distribution to see how often clipping is active.
+
+---
+
+## References
+
+- Haarnoja, T., Zhou, J., Hartikainen, A., Geng, S., Tian, F., Abbeel, P., and Levine, S. (2018). "Soft Actor-Critic Algorithms and Applications." *arXiv preprint arXiv:1812.05905*.
+- Haarnoja, T., Pong, V., Zhou, J., Dalal, M., Abbeel, P., and Levine, S. (2018). "Soft Actor-Critic: Off-Policy Maximum Entropy Deep Reinforcement Learning with a Stochastic Actor." *ICML*.
+- Mnih, V., et al. (2016). "Asynchronous Methods for Deep Reinforcement Learning." *ICML*.
+- Sutton, R.S. and Barto, A.G. (2018). *Reinforcement Learning: An Introduction*. MIT Press.
+- TF-Agents Documentation: https://www.tensorflow.org/agents

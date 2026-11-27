@@ -1,0 +1,1880 @@
+---
+title: "Chapter 7: Policy Gradient Methods with TF-Agents"
+author: "Hands-On Reinforcement Learning with TF-Agents"
+format: 
+  html:
+    toc: true
+    toc-depth: 3
+    number-sections: true
+  pdf:
+    documentclass: report
+    number-sections: true
+---
+
+```{python}
+#| label: setup
+#| echo: false
+# TF-Agents / NumPy 2.x compatibility helpers
+import os
+os.environ.setdefault('TF_CPP_MIN_LOG_LEVEL', '2')
+os.environ.setdefault('TF_USE_LEGACY_KERAS', '1')
+import numpy as np
+_orig_unique = np.unique
+def _unique_compat(ar, *args, **kwargs):
+    out = _orig_unique(ar, *args, **kwargs)
+    if isinstance(out, np.ndarray) and out.ndim >= 1 and out.size >= 1:
+        class _Compat(np.ndarray):
+            def __int__(self):
+                return int(np.asarray(self).reshape(-1)[0])
+        return np.asarray(out).view(_Compat)
+    return out
+np.unique = _unique_compat
+
+import os
+os.environ['TF_CPP_MIN_LOG_LEVEL'] = '2'
+```
+
+> *In Chapter 6, we built Deep Q-Networks that learned to score every possible action, then greedily picked the highest-scoring one. The agent was essentially a critic --- it judged actions but never committed to a behavior. In this chapter, we flip the script. Instead of asking "how good is each action?", we ask "what should I do?" and learn a policy that answers directly. And we'll do it entirely with TF-Agents components.*
+
+## 7.1 Why Policy Gradient Methods?
+
+### The Fundamental Shift: From Critic to Actor
+
+Imagine you're learning to play tennis. There are two fundamentally different ways a coach could teach you:
+
+**Approach 1 (Value-based / DQN):** After every shot, the coach pulls out a clipboard and rates every possible shot you *could* have taken --- forehand, backhand, lob, drop shot, smash --- assigning each a numerical score. You then pick the highest-scoring option. This is what DQN does. It builds a scoreboard (the Q-function) and then greedily selects the top entry.
+
+**Approach 2 (Policy-based):** Instead of scoring every option, the coach simply shapes your behavior directly. When you hit a good forehand, the coach says "yes, like that!" When you shank a backhand, the coach stays quiet. Over time, you learn to hit good forehands --- not because you computed a score for every possible shot, but because the actions that worked got reinforced. This is the essence of policy gradient methods.
+
+Policy gradient methods skip the value function entirely (or use it only as a helper). Instead of maintaining a scoreboard of action values, they learn a function --- the **policy** --- that maps states directly to actions, or more precisely, to a *probability distribution* over actions.
+
+### Three Reasons to Go Policy-Based
+
+Why would you ever skip the value function? There are three compelling reasons, and TF-Agents is designed to support all of them:
+
+1. **Continuous action spaces.** Imagine you're controlling a robot arm that can apply torque anywhere between -2.0 and +2.0 Newton-meters. There are infinitely many possible actions. You can't build a Q-table with infinite entries, and you can't take the `argmax` over a continuous range without expensive optimization. Policy gradient methods handle this naturally by outputting the *parameters* of a distribution (like the mean and standard deviation of a Normal distribution) rather than scores for each discrete action. TF-Agents' `ActorDistributionNetwork` handles this seamlessly.
+
+2. **Stochastic policies.** Sometimes the optimal strategy is genuinely random. Think of rock-paper-scissors: if you always play rock, your opponent will exploit you. The optimal policy is to play each option with equal probability. Value-based methods struggle with this because they tend to converge to deterministic policies (always pick the highest Q-value). Policy gradient methods can naturally represent and learn stochastic policies through the distributions that `ActorDistributionNetwork` produces.
+
+3. **Smoother convergence.** Value-based methods can oscillate or diverge when function approximation is involved, especially with neural networks. Policy gradient methods, by directly optimizing the policy, tend to have smoother convergence behavior --- at least in theory. The TF-Agents `ReinforceAgent` encapsulates these stability features.
+
+::: {.callout-note}
+## The Fundamental Shift
+
+Value-based methods answer: *"How good is each action?"* and then pick the best one.
+
+Policy-based methods answer: *"What should I do?"* and learn to output actions directly.
+
+This shift from evaluation to direct action selection is the core idea of policy gradient methods, and TF-Agents provides a clean, production-ready toolkit for implementing them.
+:::
+
+### The Policy Gradient Theorem: The Core Idea
+
+The entire chapter rests on one beautiful equation, known as the **Policy Gradient Theorem**:
+
+$$\nabla J(\theta) = \mathbb{E}\left[\nabla \log \pi(a|s; \theta) \cdot G\right]$$
+
+Let's unpack this piece by piece:
+
+- **$J(\theta)$** is the expected return --- the total reward we expect to accumulate when following our policy. Our goal is to maximize $J(\theta)$ by adjusting the policy parameters $\theta$.
+- **$\nabla J(\theta)$** is the gradient of $J$ with respect to $\theta$. It tells us which direction to adjust $\theta$ to increase expected return.
+- **$\pi(a|s; \theta)$** is our policy: the probability of taking action *a* in state *s*, given parameters $\theta$ (the weights of our neural network).
+- **$\nabla \log \pi(a|s; \theta)$** is the gradient of the log probability. Think of it as a "direction vector" that tells us how to change $\theta$ to make action *a* more (or less) likely in state *s*.
+- **$G$** is the return --- the total discounted reward from this point onward.
+
+**The intuition is remarkably simple:** if an action led to a good return (high $G$), we adjust the policy to make that action more likely in that state. If the return was poor, we adjust the policy to make that action less likely. The gradient of the log probability tells us *which way* to adjust the parameters, and the return tells us *how much*.
+
+::: {.callout-tip}
+## Coach's Feedback Analogy
+
+Think of it like training with a reward system: "That was a great move --- do more of that!" or "That didn't work --- try something different." The Policy Gradient Theorem formalizes this intuition into a mathematically sound update rule. TF-Agents' `ReinforceAgent` implements this exact mechanism under the hood.
+:::
+
+### REINFORCE: The Monte Carlo Policy Gradient
+
+REINFORCE, introduced by Ronald Williams in 1992, is the vanilla policy gradient algorithm. It's also called **Monte Carlo Policy Gradient** because it waits for an entire episode to finish before computing the return. The algorithm follows a simple three-step loop:
+
+1. **Run an episode** using the current policy, recording every state, action, and reward.
+2. **Compute returns** $G_t$ for each time step by summing discounted future rewards.
+3. **Update the policy** using the gradient: $\theta \leftarrow \theta + \alpha \cdot \nabla \log \pi(a_t|s_t) \cdot G_t$
+
+In TF-Agents, this entire loop is encapsulated in the `ReinforceAgent` class. You don't need to manually collect episodes, compute returns, or apply gradients --- the agent handles all of it. But understanding what happens inside is crucial for using the library effectively.
+
+---
+
+## 7.2 TF-Agents ActorDistributionNetwork
+
+### The Heart of Any Policy Gradient Method
+
+The heart of any policy gradient method is the **policy network** --- a neural network that takes a state as input and outputs a probability distribution over actions. In TF-Agents, this component is called `ActorDistributionNetwork`, and it lives in the `tf_agents.networks.actor_distribution_network` module.
+
+```{python}
+#| label: code-import-actor-network
+#| eval: true
+from tf_agents.networks import actor_distribution_network
+```
+
+`ActorDistributionNetwork` is TF-Agents' workhorse for policy gradient methods. It abstracts away the complexity of building distribution-outputting networks and gives you a clean, spec-aware interface that works with any environment.
+
+### How ActorDistributionNetwork Works
+
+Here's the essential construction pattern for a discrete action environment like CartPole:
+
+```{python}
+#| label: code-actor-discrete
+#| eval: true
+from tf_agents.environments import suite_gym
+from tf_agents.environments import tf_py_environment
+from tf_agents.networks import actor_distribution_network
+
+# Load the environment
+train_py_env = suite_gym.load('CartPole-v1')
+train_env = tf_py_environment.TFPyEnvironment(train_py_env)
+
+# Build the actor network
+actor_net = actor_distribution_network.ActorDistributionNetwork(
+    train_env.observation_spec(),
+    train_env.action_spec(),
+    fc_layer_params=(64, 64)
+)
+```
+
+Let's understand exactly what happens inside `ActorDistributionNetwork` when you construct it this way.
+
+### For Discrete Actions: The Categorical Distribution
+
+When the action spec is `Discrete(n)` (like CartPole's 2 actions), `ActorDistributionNetwork` internally builds a network that outputs a **Categorical distribution** over the *n* actions. Here's the internal architecture:
+
+```
+Observation (shape: [batch, state_dim])
+    |
+    v
+[fc_layer_params[0]-unit Dense + ReLU]
+    |
+    v
+[fc_layer_params[1]-unit Dense + ReLU]
+    |
+    v
+[logits_layer: Dense(action_dim)]   <-- unnormalized scores
+    |
+    v
+tfp.distributions.Categorical(logits=logits)
+```
+
+The `fc_layer_params` tuple controls the hidden layers. Each entry specifies the number of units in a fully connected layer with ReLU activation. After the last hidden layer, `ActorDistributionNetwork` automatically adds a **logits layer** --- a dense layer with `action_dim` output units and *no activation function*. These raw scores (logits) are then passed to TensorFlow Probability's `Categorical` distribution, which internally applies softmax to convert them into probabilities.
+
+::: {.callout-note}
+## What Are Logits?
+
+Logits are raw, unnormalized scores. A logit of 3.0 for "push left" and 1.0 for "push right" becomes probabilities of roughly 88% and 12% after softmax. `ActorDistributionNetwork` works with logits internally because they're numerically more stable than probabilities --- the softmax function handles the normalization, and working in log-space prevents underflow when probabilities are very small.
+:::
+
+You can inspect what the network produces:
+
+```{python}
+#| label: code-inspect-actor-output
+#| eval: true
+import tensorflow as tf
+
+# Create a batch of fake observations
+time_step = train_env.reset()
+observation = time_step.observation  # shape: [1, 4] for batch_size=1
+
+# Get the distribution from the actor
+# ActorDistributionNetwork.call requires (observations, step_type, network_state)
+dist, _ = actor_net(observation, time_step.step_type, ())
+
+print(f"Distribution type: {type(dist)}")
+# <class 'tensorflow_probability.python.distributions.categorical.Categorical'>
+
+print(f"Probabilities: {dist.probs_parameter().numpy()}")
+# e.g., [[0.51 0.49]]  (roughly equal at initialization)
+
+print(f"Sampled action: {dist.sample().numpy()}")
+# e.g., [1]  (randomly sampled)
+
+print(f"Most likely action (mode): {dist.mode().numpy()}")
+# e.g., [0]  (the action with highest probability)
+```
+
+At initialization, the network knows nothing, so the probabilities are roughly equal (close to 0.5 for each action in CartPole). As training progresses, the network learns to assign higher probability to the "correct" action in each state.
+
+### For Continuous Actions: Normal Distribution with TanhNormalProjectionNetwork
+
+When the action spec is `BoundedTensorSpec` with a continuous dtype (like Pendulum's torque in [-2.0, 2.0]), `ActorDistributionNetwork` takes a different approach. It outputs a **Normal distribution** parameterized by a mean and standard deviation, and it uses a `TanhNormalProjectionNetwork` internally to squash the mean into the valid action range.
+
+```{python}
+#| label: code-actor-continuous
+#| eval: true
+# Load Pendulum environment (continuous actions)
+pendulum_py_env = suite_gym.load('Pendulum-v1')
+pendulum_env = tf_py_environment.TFPyEnvironment(pendulum_py_env)
+
+# Build the actor for continuous actions
+continuous_actor_net = actor_distribution_network.ActorDistributionNetwork(
+    pendulum_env.observation_spec(),
+    pendulum_env.action_spec(),
+    fc_layer_params=(128, 128)
+)
+
+time_step = pendulum_env.reset()
+dist, _ = continuous_actor_net(time_step.observation, time_step.step_type, ())
+
+print(f"Distribution type: {type(dist)}")
+# MultivariateNormalDiag (with Tanh projection for bounded actions)
+
+print(f"Mean: {dist.mean().numpy()}")
+# e.g., [[0.01]]  (near zero at initialization)
+print(f"Stddev: {dist.stddev().numpy()}")
+# e.g., [[1.0]]   (sigma = 1 at initialization)
+```
+
+The internal architecture for continuous actions looks like this:
+
+```
+Observation (shape: [batch, state_dim])
+    |
+    v
+[fc_layer_params[0]-unit Dense + ReLU]
+    |
+    v
+[fc_layer_params[1]-unit Dense + ReLU]
+    |
+    v
+[projection layer]
+    |
+    +---> mean_head: Dense(action_dim, activation='tanh')
+    |         |
+    |         v
+    |     scale to action_spec range
+    |
+    +---> log_std_head: Dense(action_dim)
+              |
+              v
+          exp() to get sigma
+    |
+    v
+TanhNormalProjectionNetwork(mean, sigma)
+    |
+    v
+tfp.distributions.Normal(loc=mean, scale=sigma)
+    with Tanh bijector applied
+```
+
+::: {.callout-note}
+## TanhNormalProjectionNetwork Explained
+
+The `TanhNormalProjectionNetwork` is a TF-Agents utility that handles the tricky business of producing bounded continuous actions. It works in three steps:
+
+1. **Mean head:** Outputs $\mu(s)$ with `tanh` activation, squashing to [-1, 1]. This is then scaled to the environment's action range (e.g., [-2.0, 2.0] for Pendulum).
+2. **Log standard deviation head:** Outputs $\log(\sigma)$, which is exponentiated to guarantee $\sigma > 0$. The log-space representation is numerically stable and prevents $\sigma$ from collapsing to zero.
+3. **Tanh bijector:** Applies a tanh transformation to the sampled action, ensuring the final output always falls within the valid action bounds. This is cleaner than simple clipping because it preserves gradient flow.
+
+This is why you don't need to manually clip actions when using `ActorDistributionNetwork` with continuous environments --- the Tanh bijector handles it mathematically.
+:::
+
+### The fc_layer_params Pattern
+
+The `fc_layer_params` parameter is a tuple that specifies the architecture of the hidden layers. Each integer in the tuple creates one `tf.keras.layers.Dense` layer with ReLU activation:
+
+| `fc_layer_params` | Architecture | Use Case |
+|-------------------|-------------|----------|
+| `(64, 64)` | Dense(64, relu) → Dense(64, relu) → output | Simple environments (CartPole) |
+| `(128, 128)` | Dense(128, relu) → Dense(128, relu) → output | Moderate environments (Pendulum) |
+| `(256, 256, 128)` | Dense(256, relu) → Dense(256, relu) → Dense(128, relu) → output | Complex environments |
+| `()` | Direct projection (no hidden layers) | Linear policies for debugging |
+
+The output layer is *always* added automatically by `ActorDistributionNetwork` --- you never specify it in `fc_layer_params`. For discrete actions, the output layer has `action_dim` units (logits). For continuous actions, it has `2 × action_dim` units (mean + log_std).
+
+::: {.callout-warning}
+## Common Pitfall: Don't Confuse ActorDistributionNetwork with QNetwork
+
+`QNetwork` (from Chapter 6) outputs Q-values --- one score per action. `ActorDistributionNetwork` outputs a *probability distribution* over actions. They have different internal architectures and different purposes. Don't use `QNetwork` as the `actor_network` in `ReinforceAgent` --- it won't work because `ReinforceAgent` expects a distribution, not Q-values.
+:::
+
+### How Action Selection Works in TF-Agents
+
+In TF-Agents, the actor network is wrapped in a `Policy` object that handles action selection. The policy's `action()` method calls the actor network, samples from the distribution, and returns an `ActionStep`:
+
+```{python}
+#| label: code-policy-action
+#| eval: true
+from tf_agents.policies import actor_policy
+
+# Wrap the actor network in a policy
+policy = actor_policy.ActorPolicy(
+    time_step_spec=train_env.time_step_spec(),
+    action_spec=train_env.action_spec(),
+    actor_network=actor_net
+)
+
+# Use the policy to select an action
+time_step = train_env.reset()
+action_step = policy.action(time_step)
+print(f"Selected action: {action_step.action.numpy()}")
+# e.g., [1]
+```
+
+The `ActorPolicy` samples from the distribution by default, which provides natural exploration. During evaluation, you might want to use the most likely action instead. TF-Agents handles this through the `GreedyPolicy`:
+
+```{python}
+#| label: code-greedy-policy
+#| eval: true
+from tf_agents.policies import greedy_policy
+
+# Separate eval env (batch size 1) for greedy rollouts
+eval_py_env = suite_gym.load('CartPole-v1')
+eval_env = tf_py_environment.TFPyEnvironment(eval_py_env)
+
+# Greedy policy: always picks the most likely action
+eval_policy = greedy_policy.GreedyPolicy(policy)
+
+time_step = eval_env.reset()
+action_step = eval_policy.action(time_step)
+print(f"Greedy action: {action_step.action.numpy()}")
+# This returns dist.mode() instead of dist.sample()
+```
+
+---
+
+## 7.3 TF-Agents ReinforceAgent
+
+### The REINFORCE Agent Constructor
+
+Now that we have an actor network, we need an agent to train it. TF-Agents provides `ReinforceAgent` in the `tf_agents.agents.reinforce` module:
+
+```{python}
+#| label: code-import-reinforce
+#| eval: true
+from tf_agents.agents.reinforce import reinforce_agent
+```
+
+Here's the full constructor with all key parameters:
+
+```{python}
+#| label: code-reinforce-agent-full
+#| eval: true
+import tensorflow as tf
+from tf_agents.utils import common
+
+optimizer = tf.keras.optimizers.Adam(learning_rate=4e-3)
+train_step_counter = tf.Variable(0)
+
+reinforce = reinforce_agent.ReinforceAgent(
+    train_env.time_step_spec(),
+    train_env.action_spec(),
+    actor_network=actor_net,
+    optimizer=optimizer,
+    value_network=None,          # No baseline (plain REINFORCE)
+    gamma=0.99,                  # Discount factor
+    normalize_returns=True,      # Normalize returns for stability
+    train_step_counter=train_step_counter,
+    debug_summaries=False,
+    summarize_grads_and_vars=False,
+    entropy_regularization=0.01, # Optional: encourage exploration
+    gradient_clipping=1.0        # Optional: stabilize training
+)
+
+reinforce.initialize()
+```
+
+Let's understand each parameter in detail.
+
+### Key Parameters Explained
+
+| Parameter | Type | Default | Meaning |
+|-----------|------|---------|---------|
+| `time_step_spec` | `TimeStep` spec | Required | Describes the shape and dtype of observations, rewards, etc. |
+| `action_spec` | `BoundedTensorSpec` or `Discrete` | Required | Describes the action space |
+| `actor_network` | `ActorDistributionNetwork` | Required | The policy network that outputs action distributions |
+| `optimizer` | `tf.keras.optimizers.Optimizer` | Required | Optimizer for policy gradient updates |
+| `value_network` | `tf.keras.Model` or `None` | `None` | Optional baseline network for variance reduction |
+| `gamma` | `float` | `1.0` | Discount factor for future rewards |
+| `normalize_returns` | `bool` | `False` | Whether to normalize returns (subtract mean, divide by std) |
+| `train_step_counter` | `tf.Variable` | Required | Tracks the number of training steps |
+| `entropy_regularization` | `float` | `0.0` | Coefficient for entropy bonus (encourages exploration) |
+| `gradient_clipping` | `float` or `None` | `None` | Max norm for gradient clipping |
+| `debug_summaries` | `bool` | `False` | Whether to write debug summaries to TensorBoard |
+| `summarize_grads_and_vars` | `bool` | `False` | Whether to log gradient statistics to TensorBoard |
+
+::: {.callout-note}
+## Why train_step_counter Is Required
+
+TF-Agents agents require a `train_step_counter` because the library uses it internally for checkpointing, logging, and scheduling. It's a simple `tf.Variable(0)` that gets incremented after each training step. Think of it as the agent's odometer --- it tracks how much training the agent has done.
+:::
+
+### How ReinforceAgent Internally Works
+
+Understanding what happens inside `ReinforceAgent` when you call `agent.train(experience)` is crucial for debugging and tuning. Here's the internal pipeline:
+
+#### Step 1: Collect Full Episodes
+
+REINFORCE is an **on-policy, Monte Carlo** algorithm. It needs complete episodes (or at least full trajectories) to compute returns. When you feed experience to `ReinforceAgent.train()`, it expects trajectories that span entire episodes. Each trajectory contains:
+
+- `step_type`: Whether this is the first, middle, or last step of an episode
+- `observation`: The environment state
+- `action`: The action taken
+- `reward`: The reward received
+- `discount`: The discount factor
+- `next_step_type`: The type of the following step
+- `policy_info`: Additional information from the policy (like log probabilities)
+
+The `policy_info` field is critical --- when the `ActorPolicy` selects an action, it stores the log probability of that action in `policy_info['log_probability']`. This is needed for the policy gradient computation.
+
+#### Step 2: Compute Discounted Returns
+
+`ReinforceAgent` computes the discounted return $G_t$ for each time step by working backwards through the episode:
+
+$$G_t = r_t + \gamma \cdot r_{t+1} + \gamma^2 \cdot r_{t+2} + \cdots + \gamma^{T-t} \cdot r_T$$
+
+This is computed using a TensorFlow operation that efficiently handles batched trajectories. The implementation uses a reverse cumulative sum, which is the same backward-pass trick we discussed in the intuition section.
+
+If `normalize_returns=True`, the agent then normalizes the returns:
+
+```
+returns = (returns - mean(returns)) / (std(returns) + epsilon)
+```
+
+This centers the returns around zero and scales them to unit variance, which significantly improves training stability.
+
+#### Step 3: Compute Policy Gradients
+
+With returns computed, the agent calculates the policy gradient loss:
+
+$$L = -\frac{1}{T} \sum_{t=1}^{T} \log \pi(a_t|s_t) \cdot G_t$$
+
+The log probabilities $\log \pi(a_t|s_t)$ were stored in `policy_info` when the actions were selected. The agent retrieves them and multiplies by the (possibly normalized) returns.
+
+If a `value_network` is provided, the agent computes **advantages** instead of raw returns:
+
+$$A_t = G_t - V(s_t)$$
+
+The value network predicts $V(s_t)$ --- the expected return from state $s_t$. Subtracting this baseline from the actual return gives the advantage, which answers "was this action better or worse than expected?" This reduces variance without biasing the gradient.
+
+#### Step 4: Apply Entropy Regularization (Optional)
+
+If `entropy_regularization > 0`, the agent adds an entropy bonus to the loss:
+
+$$L_{total} = L_{policy} - \beta \cdot H(\pi)$$
+
+where $H(\pi)$ is the entropy of the policy distribution and $\beta$ is the `entropy_regularization` coefficient. Entropy measures how "spread out" the distribution is --- higher entropy means more uniform probabilities, which means more exploration. By subtracting entropy from the loss (remember, we minimize loss), the agent is encouraged to maintain exploratory behavior.
+
+#### Step 5: Apply Gradients
+
+Finally, the agent computes gradients of the total loss with respect to the actor network's weights (and the value network's weights, if present) and applies them using the specified optimizer. If `gradient_clipping` is set, the gradients are clipped to the specified norm before application.
+
+### REINFORCE vs. REINFORCE-with-Baseline in TF-Agents
+
+The difference between plain REINFORCE and REINFORCE with a baseline comes down to a single parameter:
+
+```{python}
+#| label: code-reinforce-vs-baseline
+#| eval: true
+# Plain REINFORCE: no baseline
+reinforce_plain = reinforce_agent.ReinforceAgent(
+    train_env.time_step_spec(),
+    train_env.action_spec(),
+    actor_network=actor_net,
+    optimizer=optimizer,
+    value_network=None,          # <-- No baseline
+    normalize_returns=True,
+    train_step_counter=tf.Variable(0)
+)
+
+# REINFORCE with baseline: value network as baseline
+from tf_agents.networks import value_network
+
+value_net = value_network.ValueNetwork(
+    train_env.observation_spec(),
+    fc_layer_params=(64, 64)
+)
+
+reinforce_baseline = reinforce_agent.ReinforceAgent(
+    train_env.time_step_spec(),
+    train_env.action_spec(),
+    actor_network=actor_net,
+    optimizer=optimizer,
+    value_network=value_net,     # <-- Baseline network
+    normalize_returns=True,
+    train_step_counter=tf.Variable(0)
+)
+```
+
+::: {.callout-note}
+## Stock Market Analogy for the Baseline
+
+Imagine you invested in a stock that gained 10% this year. Sounds great, right? But if the overall market gained 20%, your stock actually *underperformed*. The market return is your baseline. The advantage is your return minus the market return. A good investment isn't one that makes money --- it's one that makes *more* money than you expected.
+
+In REINFORCE, the value network plays the role of "the market" --- it tells you what return to expect from a given state. Actions that beat expectations get reinforced; actions that fall short get discouraged.
+:::
+
+The `ValueNetwork` class is a simple feedforward network that outputs a single scalar value (the estimated return from the given state):
+
+```{python}
+#| label: code-value-network
+#| eval: true
+from tf_agents.networks import value_network
+
+value_net = value_network.ValueNetwork(
+    train_env.observation_spec(),
+    fc_layer_params=(64, 64)
+)
+
+# Test it
+time_step = train_env.reset()
+value, _ = value_net(time_step.observation)
+print(f"Estimated value of current state: {value.numpy()}")
+# e.g., [[45.2]]  (expected return from this state)
+```
+
+::: {.callout-warning}
+## Why Doesn't the Baseline Bias the Gradient?
+
+This is the most beautiful part of the baseline trick: subtracting a baseline **does not change the expected value of the gradient**. Mathematically:
+
+$$\mathbb{E}[\nabla \log \pi(a|s) \cdot b] = b \cdot \sum_a \pi(a|s) \cdot \nabla \log \pi(a|s) = b \cdot \nabla \sum_a \pi(a|s) = b \cdot \nabla 1 = 0$$
+
+The key step is that the sum of probabilities is always 1, and the gradient of a constant is 0. So the baseline term vanishes in expectation --- it only affects the *variance* of the gradient, not its *direction*. It's like adding and subtracting the same number: the average stays the same, but the individual values are less spread out.
+:::
+
+---
+
+## 7.4 TF-Agents Replay Buffer for On-Policy Methods
+
+### Why On-Policy Methods Use Different Buffer Patterns
+
+In Chapter 6, we used `TFUniformReplayBuffer` with DQN, an **off-policy** algorithm. DQN can learn from any past experience, regardless of which policy generated it. REINFORCE, on the other hand, is **on-policy** --- it can only learn from experience generated by its *current* policy.
+
+This distinction has important implications for how we use the replay buffer:
+
+| Aspect | Off-Policy (DQN) | On-Policy (REINFORCE) |
+|--------|-----------------|----------------------|
+| Can learn from old policies? | Yes | No |
+| Buffer usage | Store and sample randomly | Store, train, then clear |
+| Sample pattern | Random mini-batches | Full episodes or trajectories |
+| Buffer size | Large (100K+) | Smaller (episode-sized) |
+| Data freshness | Stale data is fine | Must be from current policy |
+
+For REINFORCE, the replay buffer serves a different purpose than in DQN. Instead of being a long-term memory of diverse experience, it's a **staging area** for collecting episodes from the current policy before training on them.
+
+### TFUniformReplayBuffer for REINFORCE
+
+Despite the different usage pattern, we still use `TFUniformReplayBuffer` --- it's the most versatile replay buffer in TF-Agents:
+
+```{python}
+#| label: code-replay-buffer-reinforce
+#| eval: true
+from tf_agents.replay_buffers import tf_uniform_replay_buffer
+
+# Create the replay buffer
+replay_buffer = tf_uniform_replay_buffer.TFUniformReplayBuffer(
+    data_spec=reinforce.collect_data_spec,
+    batch_size=train_env.batch_size,
+    max_length=2000  # Enough for several episodes of CartPole
+)
+```
+
+The `data_spec` comes from the agent's `collect_data_spec` property, which describes the shape and type of data that the agent's collection policy produces. This is derived from the environment's time step and action specs, so it automatically adapts to any environment.
+
+The `max_length` should be large enough to hold at least a few episodes' worth of transitions. For CartPole (max 500 steps per episode), 2000 is enough for about 4 episodes. For longer episodes, increase accordingly.
+
+### The Episode-Based Collection Pattern
+
+For on-policy methods, the typical pattern is:
+
+1. **Collect** one or more episodes using the current policy
+2. **Sample** the collected experience from the buffer
+3. **Train** the agent on the sampled experience
+4. **Clear** the buffer (or let it naturally overwrite old data)
+
+This differs from DQN, where you collect one step at a time and train on random batches from the entire buffer history. With REINFORCE, you want to train on complete episodes because the return computation requires knowing when episodes end.
+
+```{python}
+#| label: code-collect-episode-pattern
+#| eval: true
+from tf_agents.trajectories import trajectory
+
+def collect_episode(environment, policy, buffer, max_steps=200):
+    """Collect one full episode and add to buffer."""
+    time_step = environment.reset()
+    policy_state = policy.get_initial_state(environment.batch_size)
+
+    for _ in range(max_steps):
+        action_step = policy.action(time_step, policy_state)
+        next_time_step = environment.step(action_step.action)
+
+        # Create trajectory and add to buffer
+        traj = trajectory.from_transition(time_step, action_step, next_time_step)
+        buffer.add_batch(traj)
+
+        time_step = next_time_step
+        policy_state = action_step.state
+
+        if time_step.is_last():
+            break
+```
+
+### How as_dataset() Works for Policy Gradient Training
+
+The `as_dataset()` method converts the replay buffer into a `tf.data.Dataset` pipeline:
+
+```{python}
+#| label: code-as-dataset
+#| eval: true
+# Seed buffer, then train on a full episode trajectory
+collect_episode(train_env, reinforce.collect_policy, replay_buffer)
+
+# REINFORCE needs complete episodes — gather_all() returns [B, T, ...]
+experience = replay_buffer.gather_all()
+print(f"Experience observation shape: {experience.observation.shape}")
+
+train_loss = reinforce.train(experience).loss
+print(f"Loss: {float(train_loss.numpy()):.4f}")
+
+# as_dataset() works once the buffer has data (seed again after clear for demos)
+replay_buffer.clear()
+collect_episode(train_env, reinforce.collect_policy, replay_buffer)
+dataset = replay_buffer.as_dataset(
+    sample_batch_size=1,
+    num_steps=2,
+    num_parallel_calls=3
+).prefetch(3)
+print(f"as_dataset ready; buffer frames={int(replay_buffer.num_frames())}")
+```
+
+For REINFORCE, prefer `replay_buffer.gather_all()` so the agent sees full episodes with correct boundaries. Use `as_dataset()` when you need a streaming `tf.data` pipeline; for on-policy REINFORCE training, gather-then-clear is the reliable pattern.
+
+::: {.callout-tip}
+## Understanding the Dataset Output
+
+The `as_dataset()` method returns tuples of `(experience, buffer_info)`. The `experience` is a `Trajectory` namedtuple containing all the data needed for training. The `buffer_info` contains metadata about the buffer state (like how many elements are stored). For most training purposes, you only need the `experience`.
+:::
+
+---
+
+## 7.5 Automatic Data Collection with Drivers
+
+### Why Use Drivers?
+
+Manually collecting episodes (as shown in the previous section) works, but TF-Agents provides a cleaner abstraction: **Drivers**. A driver automates the process of running the environment, querying the policy, and storing the results. It's the TF-Agents equivalent of a factory assembly line --- you set it up once, and it produces experience automatically.
+
+### DynamicEpisodeDriver for Collecting Full Episodes
+
+For REINFORCE, the most appropriate driver is `DynamicEpisodeDriver`, which collects a specified number of complete episodes:
+
+```{python}
+#| label: code-import-driver
+#| eval: true
+from tf_agents.drivers import dynamic_episode_driver
+```
+
+Here's how to construct and use it:
+
+```{python}
+#| label: code-dynamic-episode-driver
+#| eval: true
+from tf_agents.drivers import dynamic_episode_driver
+
+# Create the driver to collect 1 episode at a time
+driver = dynamic_episode_driver.DynamicEpisodeDriver(
+    train_env,
+    reinforce.collect_policy,
+    observers=[replay_buffer.add_batch],
+    num_episodes=1
+)
+```
+
+The driver takes four key arguments:
+
+| Argument | Meaning |
+|----------|---------|
+| `env` | The environment to run |
+| `policy` | The policy to use for action selection |
+| `observers` | List of callables that receive each trajectory |
+| `num_episodes` | How many episodes to collect per `run()` call |
+
+### The Observer Pattern for On-Policy Methods
+
+The **observer pattern** is central to how TF-Agents handles data flow. An observer is simply a callable that receives a `Trajectory` every time the driver takes a step. The most common observer is `replay_buffer.add_batch`, which stores each trajectory in the buffer:
+
+```
+Driver runs episode
+    |
+    v
+For each step:
+    1. Get observation from environment
+    2. Ask policy for action
+    3. Execute action
+    4. Create Trajectory(s, a, r, s', ...)
+    5. Call each observer with the Trajectory
+         |
+         v
+    replay_buffer.add_batch(trajectory)
+```
+
+You can add multiple observers. For example, you might want to track episode rewards:
+
+```{python}
+#| label: code-multiple-observers
+#| eval: true
+import tensorflow as tf
+from tf_agents.metrics import tf_metrics
+
+# Metric to track average return
+return_metric = tf_metrics.AverageReturnMetric()
+
+# Driver with multiple observers
+driver = dynamic_episode_driver.DynamicEpisodeDriver(
+    train_env,
+    reinforce.collect_policy,
+    observers=[
+        replay_buffer.add_batch,   # Store experience
+        return_metric,             # Track returns
+    ],
+    num_episodes=1
+)
+```
+
+### Seeding and Warm-Starting
+
+Before training begins, it's good practice to warm-start the buffer with some initial experience. This ensures the agent has data to learn from on the first training step:
+
+```{python}
+#| label: code-warm-start
+#| eval: true
+from tf_agents.policies import random_tf_policy
+
+# Create a random policy for warm-start
+random_policy = random_tf_policy.RandomTFPolicy(
+    train_env.time_step_spec(),
+    train_env.action_spec()
+)
+
+# Create a warm-start driver
+warm_start_driver = dynamic_episode_driver.DynamicEpisodeDriver(
+    train_env,
+    random_policy,
+    observers=[replay_buffer.add_batch],
+    num_episodes=5  # Collect 5 random episodes
+)
+
+# Run warm-start
+warm_start_driver.run()
+print(f"Buffer has {int(replay_buffer.num_frames())} frames after warm-start")
+```
+
+::: {.callout-warning}
+## Common Pitfall: Forgetting to Warm Start
+
+If you skip the initial data collection with a random policy, the replay buffer will be empty when training begins. The `as_dataset` call will return no samples, and `agent.train()` will fail or produce NaN losses. Always collect at least a few episodes before starting training.
+:::
+
+### Using the Driver in the Training Loop
+
+Once set up, the driver makes the training loop remarkably clean:
+
+```{python}
+#| label: code-driver-in-loop
+#| eval: true
+num_iterations = 20
+# Training loop: collect full episode → gather_all → train → clear
+for iteration in range(num_iterations):
+    replay_buffer.clear()
+    driver.run()
+    experience = replay_buffer.gather_all()
+    train_loss = reinforce.train(experience).loss
+
+    if iteration % 5 == 0:
+        print(f"Iteration {iteration} | Loss: {float(train_loss.numpy()):.4f}")
+```
+
+---
+
+## 7.6 The TF-Agents REINFORCE Training Loop
+
+### Collect Full Episodes → Compute Returns → Train
+
+The REINFORCE training loop in TF-Agents follows a clean, three-phase cycle:
+
+```
+Collect episodes → Sample from buffer → Train agent → Repeat
+```
+
+Here's a complete training loop that puts all the pieces together:
+
+```{python}
+#| label: code-reinforce-training-loop
+#| eval: true
+import tensorflow as tf
+from tf_agents.environments import suite_gym
+from tf_agents.environments import tf_py_environment
+from tf_agents.networks import actor_distribution_network
+from tf_agents.agents.reinforce import reinforce_agent
+from tf_agents.replay_buffers import tf_uniform_replay_buffer
+from tf_agents.drivers import dynamic_episode_driver
+from tf_agents.policies import random_tf_policy
+
+# --- Setup ---
+train_py_env = suite_gym.load('CartPole-v1')
+train_env = tf_py_environment.TFPyEnvironment(train_py_env)
+
+actor_net = actor_distribution_network.ActorDistributionNetwork(
+    train_env.observation_spec(),
+    train_env.action_spec(),
+    fc_layer_params=(64, 64)
+)
+
+optimizer = tf.keras.optimizers.Adam(learning_rate=4e-3)
+train_step_counter = tf.Variable(0)
+
+reinforce = reinforce_agent.ReinforceAgent(
+    train_env.time_step_spec(),
+    train_env.action_spec(),
+    actor_network=actor_net,
+    optimizer=optimizer,
+    value_network=None,
+    gamma=0.99,
+    normalize_returns=True,
+    train_step_counter=train_step_counter
+)
+reinforce.initialize()
+
+replay_buffer = tf_uniform_replay_buffer.TFUniformReplayBuffer(
+    data_spec=reinforce.collect_data_spec,
+    batch_size=train_env.batch_size,
+    max_length=2000
+)
+
+# --- Warm start with random episodes ---
+random_policy = random_tf_policy.RandomTFPolicy(
+    train_env.time_step_spec(),
+    train_env.action_spec()
+)
+
+warm_start_driver = dynamic_episode_driver.DynamicEpisodeDriver(
+    train_env,
+    random_policy,
+    observers=[replay_buffer.add_batch],
+    num_episodes=5
+)
+warm_start_driver.run()
+
+# --- Training driver ---
+driver = dynamic_episode_driver.DynamicEpisodeDriver(
+    train_env,
+    reinforce.collect_policy,
+    observers=[replay_buffer.add_batch],
+    num_episodes=1
+)
+
+# --- Training loop ---
+import numpy as np
+
+num_iterations = 20
+episode_rewards = []
+
+for iteration in range(num_iterations):
+    replay_buffer.clear()
+    driver.run()
+    experience = replay_buffer.gather_all()
+    train_loss = reinforce.train(experience).loss
+
+    episode_reward = float(np.asarray(tf.reduce_sum(experience.reward)).mean())
+    episode_rewards.append(episode_reward)
+
+    if (iteration + 1) % 10 == 0:
+        avg_reward = float(np.mean(episode_rewards[-10:]))
+        print(f"Iteration {iteration+1:4d} | "
+              f"Episode Reward: {episode_rewards[-1]:.1f} | "
+              f"Avg (10): {avg_reward:.1f} | "
+              f"Loss: {float(train_loss.numpy()):.4f}")
+```
+
+### Using agent.train(experience) with Trajectory Batches
+
+The `agent.train(experience)` method is the heart of the training process. It accepts a `Trajectory` (or batch of trajectories) and returns a `LossInfo` namedtuple containing the loss value:
+
+```{python}
+#| label: code-train-experience
+#| eval: true
+# Ensure a fresh full episode is in the buffer
+replay_buffer.clear()
+driver.run()
+experience = replay_buffer.gather_all()
+result = reinforce.train(experience)
+print(f"Loss: {float(result.loss.numpy()):.4f}")
+replay_buffer.clear()
+```
+
+Under the hood, `train()` does several things:
+
+1. **Extracts log probabilities** from `experience.policy_info['log_probability']`
+2. **Computes discounted returns** by working backwards through each episode
+3. **Normalizes returns** if `normalize_returns=True`
+4. **Computes the policy gradient loss**: $-\text{mean}(\log \pi(a|s) \cdot G)$
+5. **Adds entropy regularization** if configured
+6. **Computes gradients** using `tf.GradientTape`
+7. **Applies gradients** using the optimizer
+8. **Increments** the `train_step_counter`
+
+### How normalize_returns=True Reduces Variance Automatically
+
+When `normalize_returns=True`, the agent automatically normalizes the returns before using them in the gradient computation:
+
+```
+normalized_returns = (returns - mean(returns)) / (std(returns) + 1e-8)
+```
+
+This has several beneficial effects:
+
+- **Centers the signal:** Returns above average become positive (reinforce the action), returns below average become negative (discourage the action). This is more informative than raw returns, which are always positive in most environments.
+- **Stabilizes the scale:** By dividing by the standard deviation, the magnitude of the gradient updates stays consistent across episodes with very different total rewards.
+- **Accelerates learning:** The normalized signal gives the optimizer a clearer direction, similar to how input normalization helps neural network training in supervised learning.
+
+::: {.callout-tip}
+## When to Use normalize_returns
+
+Always set `normalize_returns=True` for REINFORCE unless you have a specific reason not to. The variance reduction is essentially free --- it doesn't bias the gradient direction, just rescales it. The only case where you might disable it is if you're comparing against a from-scratch implementation that doesn't normalize, to ensure a fair comparison.
+:::
+
+---
+
+## 7.7 Continuous Actions with REINFORCE
+
+### Pendulum Environment with suite_gym
+
+The Pendulum environment is the canonical continuous control benchmark for policy gradient methods. The goal is to swing up a pendulum and keep it balanced upright, applying continuous torque.
+
+```{python}
+#| label: code-pendulum-setup
+#| eval: true
+# Load Pendulum environment
+pendulum_py_env = suite_gym.load('Pendulum-v1')
+pendulum_env = tf_py_environment.TFPyEnvironment(pendulum_py_env)
+
+print(f"Observation spec: {pendulum_env.observation_spec()}")
+# BoundedTensorSpec(shape=(3,), dtype=tf.float32, ...)
+# [cos(theta), sin(theta), theta_dot]
+
+print(f"Action spec: {pendulum_env.action_spec()}")
+# BoundedTensorSpec(shape=(1,), dtype=tf.float32, minimum=-2.0, maximum=2.0)
+# Torque in [-2.0, 2.0] Newton-meters
+```
+
+The state consists of three values:
+- `cos(theta)`: The cosine of the pendulum angle
+- `sin(theta)`: The sine of the pendulum angle
+- `theta_dot`: The angular velocity
+
+The action is a single continuous value: the torque to apply, bounded between -2.0 and +2.0 Newton-meters.
+
+### How ActorDistributionNetwork Handles Continuous Action Spaces
+
+For continuous actions, `ActorDistributionNetwork` automatically detects the action spec type and switches to its continuous mode:
+
+```{python}
+#| label: code-continuous-actor
+#| eval: true
+continuous_actor_net = actor_distribution_network.ActorDistributionNetwork(
+    pendulum_env.observation_spec(),
+    pendulum_env.action_spec(),
+    fc_layer_params=(128, 128)
+)
+
+# Test it
+time_step = pendulum_env.reset()
+dist, _ = continuous_actor_net(time_step.observation, time_step.step_type, ())
+
+print(f"Distribution: {type(dist)}")
+# MultivariateNormalDiag (Tanh-projected for bounded actions)
+
+action = dist.sample()
+print(f"Sampled action: {action.numpy()}")
+# e.g., [[0.35]]  (torque value)
+```
+
+The network internally creates two output heads:
+1. **Mean head:** Produces $\mu(s)$ with tanh activation, scaled to the action range [-2.0, 2.0]
+2. **Log standard deviation head:** Produces $\log(\sigma)$, exponentiated to get $\sigma$
+
+These are combined into a `Normal` distribution, and the Tanh bijector ensures sampled actions stay within bounds.
+
+### The TanhNormalProjectionNetwork for Bounded Actions
+
+The key challenge with continuous actions is ensuring the output stays within the environment's valid range. Simple clipping (like `np.clip(action, -2.0, 2.0)`) breaks gradient flow at the boundaries. TF-Agents solves this elegantly with the `TanhNormalProjectionNetwork`:
+
+```{python}
+#| label: code-tanh-normal
+#| eval: true
+# Lives under agents.sac in TF-Agents 0.19 (not tf_agents.networks)
+from tf_agents.agents.sac import tanh_normal_projection_network
+
+# This is what ActorDistributionNetwork uses internally for continuous actions
+projection = tanh_normal_projection_network.TanhNormalProjectionNetwork(
+    pendulum_env.action_spec()
+)
+print(f"Projection network: {type(projection).__name__}")
+
+# It takes raw network outputs and produces a proper distribution
+# The mean is squashed through tanh and scaled to the action range
+# The std is computed from log_std via exp()
+```
+
+The Tanh bijector mathematically transforms the distribution so that:
+- The probability mass is concentrated within the valid action range
+- Gradient flow is preserved at the boundaries (unlike clipping)
+- The distribution remains a valid probability distribution
+
+### Training Loop for Continuous Control
+
+The training loop for Pendulum is structurally identical to CartPole --- the beauty of TF-Agents is that the same code works for both discrete and continuous environments:
+
+```{python}
+#| label: code-pendulum-training
+#| eval: true
+# Create the agent for Pendulum
+pendulum_actor_net = actor_distribution_network.ActorDistributionNetwork(
+    pendulum_env.observation_spec(),
+    pendulum_env.action_spec(),
+    fc_layer_params=(128, 128)
+)
+
+pendulum_optimizer = tf.keras.optimizers.Adam(learning_rate=3e-4)
+pendulum_train_step = tf.Variable(0)
+
+pendulum_reinforce = reinforce_agent.ReinforceAgent(
+    pendulum_env.time_step_spec(),
+    pendulum_env.action_spec(),
+    actor_network=pendulum_actor_net,
+    optimizer=pendulum_optimizer,
+    value_network=None,
+    gamma=0.99,
+    normalize_returns=True,
+    train_step_counter=pendulum_train_step
+)
+pendulum_reinforce.initialize()
+
+# Replay buffer
+pendulum_buffer = tf_uniform_replay_buffer.TFUniformReplayBuffer(
+    data_spec=pendulum_reinforce.collect_data_spec,
+    batch_size=pendulum_env.batch_size,
+    max_length=5000  # Pendulum episodes are typically 200 steps
+)
+
+# Warm start
+pendulum_random_policy = random_tf_policy.RandomTFPolicy(
+    pendulum_env.time_step_spec(),
+    pendulum_env.action_spec()
+)
+
+pendulum_warm_start = dynamic_episode_driver.DynamicEpisodeDriver(
+    pendulum_env,
+    pendulum_random_policy,
+    observers=[pendulum_buffer.add_batch],
+    num_episodes=5
+)
+pendulum_warm_start.run()
+
+# Training driver
+pendulum_driver = dynamic_episode_driver.DynamicEpisodeDriver(
+    pendulum_env,
+    pendulum_reinforce.collect_policy,
+    observers=[pendulum_buffer.add_batch],
+    num_episodes=1
+)
+
+# Training loop
+import numpy as np
+
+num_iterations = 20
+pendulum_rewards = []
+
+for iteration in range(num_iterations):
+    pendulum_buffer.clear()
+    pendulum_driver.run()
+    experience = pendulum_buffer.gather_all()
+    train_loss = pendulum_reinforce.train(experience).loss
+
+    episode_reward = float(np.asarray(tf.reduce_sum(experience.reward)).mean())
+    pendulum_rewards.append(episode_reward)
+
+    if (iteration + 1) % 10 == 0:
+        avg_reward = float(np.mean(pendulum_rewards[-10:]))
+        print(f"Iteration {iteration+1:4d} | "
+              f"Episode Reward: {episode_reward:.1f} | "
+              f"Avg (10): {avg_reward:.1f} | "
+              f"Loss: {float(train_loss.numpy()):.4f}")
+```
+
+::: {.callout-note}
+## Learning Rate Differences: Discrete vs. Continuous
+
+Notice that the learning rate for Pendulum (3e-4) is lower than for CartPole (4e-3). Continuous action spaces generally require smaller learning rates because:
+
+1. The action space is infinite, so each gradient update affects a continuum of possible actions.
+2. The Normal distribution's parameters (mean and std) are more sensitive to changes than categorical logits.
+3. The Tanh squashing introduces additional nonlinearity that can amplify gradient magnitudes.
+
+Start with a conservative learning rate and increase if training is too slow.
+:::
+
+---
+
+## 7.8 Evaluation with TF-Agents Metrics
+
+### tf_metrics.AverageReturnMetric for Policy Gradient Evaluation
+
+TF-Agents provides a suite of metrics in the `tf_agents.metrics.tf_metrics` module that make evaluation clean and efficient. The most important metric for policy gradient methods is `AverageReturnMetric`:
+
+```{python}
+#| label: code-import-metrics
+#| eval: true
+from tf_agents.metrics import tf_metrics
+from tf_agents.eval import metric_utils
+```
+
+The `AverageReturnMetric` tracks the total return per episode and maintains a running average:
+
+```{python}
+#| label: code-average-return-metric
+#| eval: true
+# Create the metric
+return_metric = tf_metrics.AverageReturnMetric()
+
+# Create a separate evaluation environment
+eval_py_env = suite_gym.load('CartPole-v1')
+eval_env = tf_py_environment.TFPyEnvironment(eval_py_env)
+
+# Create an evaluation driver
+eval_driver = dynamic_episode_driver.DynamicEpisodeDriver(
+    eval_env,
+    reinforce.policy,  # Greedy policy (no exploration)
+    observers=[return_metric],
+    num_episodes=10
+)
+
+# Run evaluation
+eval_driver.run()
+
+# Get the result
+avg_return = return_metric.result()
+print(f"Average Return: {float(avg_return.numpy()):.1f}")
+```
+
+### The metric_utils.eager_compute Pattern
+
+For a more comprehensive evaluation, TF-Agents provides `metric_utils.eager_compute`, which runs multiple metrics across multiple episodes:
+
+```{python}
+#| label: code-eager-compute
+#| eval: true
+from tf_agents.eval import metric_utils
+
+def evaluate_agent(agent, eval_env, num_episodes=10):
+    """Evaluate the agent and return average return."""
+    # Create metrics
+    metrics = [
+        tf_metrics.AverageReturnMetric(),
+        tf_metrics.AverageEpisodeLengthMetric(),
+    ]
+
+    # Create evaluation driver
+    eval_driver = dynamic_episode_driver.DynamicEpisodeDriver(
+        eval_env,
+        agent.policy,  # Greedy policy
+        observers=[m for m in metrics],
+        num_episodes=num_episodes
+    )
+
+    # Run evaluation
+    eval_driver.run()
+
+    # Collect results
+    results = {}
+    for m in metrics:
+        results[m.name] = m.result().numpy()
+
+    return results
+
+# Usage
+results = evaluate_agent(reinforce, eval_env, num_episodes=5)
+print(f"Avg Return: {float(results['AverageReturn']):.1f}")
+print(f"Avg Episode Length: {float(results['AverageEpisodeLength']):.1f}")
+```
+
+### Comparing Training Progress Across Episodes
+
+To track training progress, you can evaluate periodically during training:
+
+```{python}
+#| label: code-training-with-eval
+#| eval: true
+# Setup evaluation
+eval_py_env = suite_gym.load('CartPole-v1')
+eval_env = tf_py_environment.TFPyEnvironment(eval_py_env)
+
+return_metric = tf_metrics.AverageReturnMetric()
+eval_driver = dynamic_episode_driver.DynamicEpisodeDriver(
+    eval_env,
+    reinforce.policy,
+    observers=[return_metric],
+    num_episodes=10
+)
+
+# Training loop with periodic evaluation
+num_iterations = 20
+eval_frequency = 10
+
+for iteration in range(num_iterations):
+    replay_buffer.clear()
+    driver.run()
+    experience = replay_buffer.gather_all()
+    train_loss = reinforce.train(experience).loss
+
+    # Periodic evaluation
+    if (iteration + 1) % eval_frequency == 0:
+        return_metric.reset()
+        eval_driver.run()
+        avg_return = float(return_metric.result().numpy())
+        print(f"Iteration {iteration+1:4d} | "
+              f"Avg Return (eval): {avg_return:.1f} | "
+              f"Loss: {float(train_loss.numpy()):.4f}")
+```
+
+::: {.callout-tip}
+## Why Use a Separate Evaluation Environment?
+
+Always use a separate environment for evaluation. The training environment's state may be affected by the collection process, and you want evaluation to be a clean, independent test. Additionally, the evaluation uses the greedy policy (no exploration noise), so it measures what the agent has actually learned, not how lucky it got with random actions.
+:::
+
+---
+
+## 7.9 Complete End-to-End REINFORCE Example
+
+### CartPole with Discrete Actions
+
+Here's a complete, working example that trains REINFORCE on CartPole using only TF-Agents components:
+
+```{python}
+#| label: code-complete-cartpole
+#| eval: true
+"""
+Complete REINFORCE example: CartPole with TF-Agents
+"""
+import os
+os.environ['TF_CPP_MIN_LOG_LEVEL'] = '2'
+
+import tensorflow as tf
+from tf_agents.environments import suite_gym
+from tf_agents.environments import tf_py_environment
+from tf_agents.networks import actor_distribution_network, value_network
+from tf_agents.agents.reinforce import reinforce_agent
+from tf_agents.replay_buffers import tf_uniform_replay_buffer
+from tf_agents.drivers import dynamic_episode_driver
+from tf_agents.policies import random_tf_policy, greedy_policy
+from tf_agents.metrics import tf_metrics
+
+# ============================================================
+# 1. Environment Setup
+# ============================================================
+train_py_env = suite_gym.load('CartPole-v1')
+train_env = tf_py_environment.TFPyEnvironment(train_py_env)
+
+eval_py_env = suite_gym.load('CartPole-v1')
+eval_env = tf_py_environment.TFPyEnvironment(eval_py_env)
+
+# ============================================================
+# 2. Actor Network
+# ============================================================
+actor_net = actor_distribution_network.ActorDistributionNetwork(
+    train_env.observation_spec(),
+    train_env.action_spec(),
+    fc_layer_params=(64, 64)
+)
+
+# ============================================================
+# 3. Value Network (Baseline)
+# ============================================================
+value_net = value_network.ValueNetwork(
+    train_env.observation_spec(),
+    fc_layer_params=(64, 64)
+)
+
+# ============================================================
+# 4. REINFORCE Agent with Baseline
+# ============================================================
+optimizer = tf.keras.optimizers.Adam(learning_rate=4e-3)
+train_step_counter = tf.Variable(0)
+
+reinforce = reinforce_agent.ReinforceAgent(
+    train_env.time_step_spec(),
+    train_env.action_spec(),
+    actor_network=actor_net,
+    optimizer=optimizer,
+    value_network=value_net,
+    gamma=0.99,
+    normalize_returns=True,
+    entropy_regularization=0.01,
+    gradient_clipping=1.0,
+    train_step_counter=train_step_counter
+)
+reinforce.initialize()
+
+# ============================================================
+# 5. Replay Buffer
+# ============================================================
+replay_buffer = tf_uniform_replay_buffer.TFUniformReplayBuffer(
+    data_spec=reinforce.collect_data_spec,
+    batch_size=train_env.batch_size,
+    max_length=2000
+)
+
+# ============================================================
+# 6. Warm Start with Random Policy
+# ============================================================
+random_policy = random_tf_policy.RandomTFPolicy(
+    train_env.time_step_spec(),
+    train_env.action_spec()
+)
+
+warm_start_driver = dynamic_episode_driver.DynamicEpisodeDriver(
+    train_env,
+    random_policy,
+    observers=[replay_buffer.add_batch],
+    num_episodes=5
+)
+warm_start_driver.run()
+print(f"Buffer has {int(replay_buffer.num_frames())} frames after warm-start")
+
+# ============================================================
+# 7. Training Driver
+# ============================================================
+driver = dynamic_episode_driver.DynamicEpisodeDriver(
+    train_env,
+    reinforce.collect_policy,
+    observers=[replay_buffer.add_batch],
+    num_episodes=1
+)
+
+# ============================================================
+# 8. Evaluation Setup
+# ============================================================
+return_metric = tf_metrics.AverageReturnMetric()
+episode_length_metric = tf_metrics.AverageEpisodeLengthMetric()
+
+eval_driver = dynamic_episode_driver.DynamicEpisodeDriver(
+    eval_env,
+    reinforce.policy,  # Greedy policy
+    observers=[return_metric, episode_length_metric],
+    num_episodes=3
+)
+
+# ============================================================
+# 9. Training Loop
+# ============================================================
+import numpy as np
+
+num_iterations = 20
+eval_frequency = 10
+episode_rewards = []
+
+print("Starting REINFORCE training on CartPole-v1...")
+print("=" * 60)
+
+for iteration in range(num_iterations):
+    replay_buffer.clear()
+    driver.run()
+    experience = replay_buffer.gather_all()
+    train_loss = reinforce.train(experience).loss
+
+    episode_reward = float(np.asarray(tf.reduce_sum(experience.reward)).mean())
+    episode_rewards.append(episode_reward)
+
+    # Periodic evaluation
+    if (iteration + 1) % eval_frequency == 0:
+        return_metric.reset()
+        episode_length_metric.reset()
+        eval_driver.run()
+
+        avg_return = float(return_metric.result().numpy())
+        avg_length = float(episode_length_metric.result().numpy())
+        avg_training = float(np.mean(episode_rewards[-eval_frequency:]))
+
+        print(f"Iteration {iteration+1:4d} | "
+              f"Eval Return: {avg_return:6.1f} | "
+              f"Avg Length: {avg_length:5.1f} | "
+              f"Train Avg ({eval_frequency}): {avg_training:5.1f} | "
+              f"Loss: {float(train_loss.numpy()):.4f}")
+
+print("=" * 60)
+print("Training complete!")
+
+# Final evaluation
+return_metric.reset()
+eval_driver.run()
+final_return = float(return_metric.result().numpy())
+print(f"Final Average Return: {final_return:.1f} (max: 500)")
+```
+
+### Pendulum with Continuous Actions
+
+Here's the equivalent example for the Pendulum environment:
+
+```{python}
+#| label: code-complete-pendulum
+#| eval: true
+"""
+Complete REINFORCE example: Pendulum with TF-Agents
+"""
+import os
+os.environ['TF_CPP_MIN_LOG_LEVEL'] = '2'
+
+import tensorflow as tf
+from tf_agents.environments import suite_gym
+from tf_agents.environments import tf_py_environment
+from tf_agents.networks import actor_distribution_network, value_network
+from tf_agents.agents.reinforce import reinforce_agent
+from tf_agents.replay_buffers import tf_uniform_replay_buffer
+from tf_agents.drivers import dynamic_episode_driver
+from tf_agents.policies import random_tf_policy
+from tf_agents.metrics import tf_metrics
+
+# ============================================================
+# 1. Environment Setup
+# ============================================================
+train_py_env = suite_gym.load('Pendulum-v1')
+train_env = tf_py_environment.TFPyEnvironment(train_py_env)
+
+eval_py_env = suite_gym.load('Pendulum-v1')
+eval_env = tf_py_environment.TFPyEnvironment(eval_py_env)
+
+# ============================================================
+# 2. Actor Network (larger for continuous control)
+# ============================================================
+actor_net = actor_distribution_network.ActorDistributionNetwork(
+    train_env.observation_spec(),
+    train_env.action_spec(),
+    fc_layer_params=(128, 128)
+)
+
+# ============================================================
+# 3. Value Network (Baseline)
+# ============================================================
+value_net = value_network.ValueNetwork(
+    train_env.observation_spec(),
+    fc_layer_params=(128, 128)
+)
+
+# ============================================================
+# 4. REINFORCE Agent
+# ============================================================
+optimizer = tf.keras.optimizers.Adam(learning_rate=3e-4)
+train_step_counter = tf.Variable(0)
+
+reinforce = reinforce_agent.ReinforceAgent(
+    train_env.time_step_spec(),
+    train_env.action_spec(),
+    actor_network=actor_net,
+    optimizer=optimizer,
+    value_network=value_net,
+    gamma=0.99,
+    normalize_returns=True,
+    entropy_regularization=0.01,
+    gradient_clipping=1.0,
+    train_step_counter=train_step_counter
+)
+reinforce.initialize()
+
+# ============================================================
+# 5. Replay Buffer
+# ============================================================
+replay_buffer = tf_uniform_replay_buffer.TFUniformReplayBuffer(
+    data_spec=reinforce.collect_data_spec,
+    batch_size=train_env.batch_size,
+    max_length=5000
+)
+
+# ============================================================
+# 6. Warm Start
+# ============================================================
+random_policy = random_tf_policy.RandomTFPolicy(
+    train_env.time_step_spec(),
+    train_env.action_spec()
+)
+
+warm_start_driver = dynamic_episode_driver.DynamicEpisodeDriver(
+    train_env,
+    random_policy,
+    observers=[replay_buffer.add_batch],
+    num_episodes=5
+)
+warm_start_driver.run()
+
+# ============================================================
+# 7. Training Driver
+# ============================================================
+driver = dynamic_episode_driver.DynamicEpisodeDriver(
+    train_env,
+    reinforce.collect_policy,
+    observers=[replay_buffer.add_batch],
+    num_episodes=1
+)
+
+# ============================================================
+# 8. Evaluation Setup
+# ============================================================
+return_metric = tf_metrics.AverageReturnMetric()
+
+eval_driver = dynamic_episode_driver.DynamicEpisodeDriver(
+    eval_env,
+    reinforce.policy,
+    observers=[return_metric],
+    num_episodes=3
+)
+
+# ============================================================
+# 9. Training Loop
+# ============================================================
+import numpy as np
+
+num_iterations = 20
+eval_frequency = 10
+episode_rewards = []
+
+print("Starting REINFORCE training on Pendulum-v1...")
+print("=" * 60)
+
+for iteration in range(num_iterations):
+    replay_buffer.clear()
+    driver.run()
+    experience = replay_buffer.gather_all()
+    train_loss = reinforce.train(experience).loss
+
+    episode_reward = float(np.asarray(tf.reduce_sum(experience.reward)).mean())
+    episode_rewards.append(episode_reward)
+
+    # Periodic evaluation
+    if (iteration + 1) % eval_frequency == 0:
+        return_metric.reset()
+        eval_driver.run()
+
+        avg_return = float(return_metric.result().numpy())
+        avg_training = float(np.mean(episode_rewards[-eval_frequency:]))
+
+        print(f"Iteration {iteration+1:4d} | "
+              f"Eval Return: {avg_return:7.1f} | "
+              f"Train Avg ({eval_frequency}): {avg_training:7.1f} | "
+              f"Loss: {float(train_loss.numpy()):.4f}")
+
+print("=" * 60)
+print("Training complete!")
+
+# Final evaluation
+return_metric.reset()
+eval_driver.run()
+final_return = float(return_metric.result().numpy())
+print(f"Final Average Return: {final_return:.1f}")
+```
+
+::: {.callout-note}
+## Expected Results
+
+For CartPole-v1 with REINFORCE + baseline:
+- The agent should reach an average return of 200+ (the maximum) within 300-500 iterations.
+- Without a baseline, convergence is slower and more variable, but still achievable.
+
+For Pendulum-v1 with REINFORCE + baseline:
+- The agent should reach an average return of approximately -200 to -150 (the maximum is around -120).
+- REINFORCE alone struggles with Pendulum due to high variance; the baseline is essential.
+- For better Pendulum performance, consider Actor-Critic methods (covered in the next chapter).
+:::
+
+---
+
+## 7.10 Advanced Policy Gradient Features
+
+### Baseline Networks for Variance Reduction
+
+We've already seen the `value_network` parameter in `ReinforceAgent`, but let's dig deeper into how baselines work and why they're so effective.
+
+The value network learns to predict $V(s)$ --- the expected return from state $s$. During training, the agent computes the **advantage**:
+
+$$A_t = G_t - V(s_t)$$
+
+This advantage replaces the raw return in the policy gradient:
+
+$$\nabla J(\theta) = \mathbb{E}\left[\nabla \log \pi(a|s; \theta) \cdot A(s, a)\right]$$
+
+The advantage is more informative than the raw return because it answers a more precise question: "Was this action better or worse than what I expected from this state?" rather than the vaguer "Was this episode good or bad?"
+
+```{python}
+#| label: code-baseline-deep-dive
+#| eval: true
+# Value network architecture matters
+value_net = value_network.ValueNetwork(
+    train_env.observation_spec(),
+    fc_layer_params=(128, 128, 64)  # Deeper for complex environments
+)
+
+# The value network is trained alongside the policy
+# Its loss is MSE between predicted V(s) and actual returns
+# ReinforceAgent handles this automatically when value_network is provided
+```
+
+::: {.callout-note}
+## How the Value Network Learns
+
+The value network is trained with a standard mean squared error loss:
+
+$$L_V = \frac{1}{T} \sum_{t=1}^{T} (G_t - V(s_t))^2$$
+
+This is computed automatically by `ReinforceAgent` when a `value_network` is provided. The value network's gradients are computed and applied alongside the policy gradients, using the same optimizer. You don't need to manually train the value network --- it's all handled internally.
+:::
+
+### Return Normalization
+
+We've discussed `normalize_returns=True` briefly, but let's understand why it's so effective.
+
+Without normalization, the returns in a typical CartPole episode might range from 10 to 500. Early in training, returns are small (the agent falls quickly), so gradients are small. Later, returns are large (the agent balances longer), so gradients are large. This changing scale makes it hard for the optimizer to find a good learning rate.
+
+With normalization, returns are always centered around zero with unit variance, regardless of the episode length. This means:
+
+- The optimizer sees a consistent signal magnitude throughout training
+- Actions that performed better than average get reinforced (positive advantage)
+- Actions that performed worse than average get discouraged (negative advantage)
+- The learning rate can stay constant throughout training
+
+```{python}
+#| label: code-normalization-effect
+#| eval: false
+# Conceptual: without normalization, returns may range from ~10 to 500 and
+# gradient magnitude swings wildly. With normalize_returns=True, returns are
+# centered/scaled (~N(0, 1)) so updates stay consistent. Always prefer:
+# reinforce = reinforce_agent.ReinforceAgent(..., normalize_returns=True, ...)
+```
+
+### Entropy Regularization
+
+Entropy regularization is a powerful technique for maintaining exploration throughout training. The entropy of a policy distribution measures how "spread out" the probabilities are:
+
+- **High entropy:** Uniform distribution (all actions equally likely) → maximum exploration
+- **Low entropy:** Peaked distribution (one action much more likely) → maximum exploitation
+
+By adding an entropy bonus to the loss, we encourage the policy to maintain some level of exploration:
+
+$$L_{total} = L_{policy} - \beta \cdot H(\pi)$$
+
+where $H(\pi)$ is the entropy of the policy distribution and $\beta$ is the `entropy_regularization` coefficient.
+
+```{python}
+#| label: code-entropy-regularization
+#| eval: true
+# With entropy regularization
+reinforce = reinforce_agent.ReinforceAgent(
+    train_env.time_step_spec(),
+    train_env.action_spec(),
+    actor_network=actor_net,
+    optimizer=optimizer,
+    value_network=value_net,
+    gamma=0.99,
+    normalize_returns=True,
+    entropy_regularization=0.01,  # Small positive value
+    train_step_counter=tf.Variable(0)
+)
+```
+
+::: {.callout-tip}
+## Choosing the Entropy Coefficient
+
+The right value for `entropy_regularization` depends on the environment:
+
+- **CartPole:** 0.001 to 0.01 (simple environment, less exploration needed)
+- **Pendulum:** 0.01 to 0.1 (continuous actions benefit from more exploration)
+- **Complex environments:** 0.01 to 0.05
+
+Too high: the policy stays random and never converges.
+Too low: the policy converges quickly but may get stuck in a suboptimal behavior.
+
+Start with 0.01 and adjust based on training behavior.
+:::
+
+### Gradient Clipping
+
+Gradient clipping prevents the optimizer from taking steps that are too large, which can destabilize training. In policy gradient methods, large gradients can occur when:
+
+- The policy assigns very low probability to an action that happened to produce a high return
+- The return is unusually large (e.g., a lucky episode)
+- The value network's predictions are far from the actual returns
+
+```{python}
+#| label: code-gradient-clipping
+#| eval: true
+# With gradient clipping
+reinforce = reinforce_agent.ReinforceAgent(
+    train_env.time_step_spec(),
+    train_env.action_spec(),
+    actor_network=actor_net,
+    optimizer=optimizer,
+    value_network=value_net,
+    gamma=0.99,
+    normalize_returns=True,
+    gradient_clipping=1.0,  # Clip gradients to norm of 1.0
+    train_step_counter=tf.Variable(0)
+)
+```
+
+When `gradient_clipping` is set, TF-Agents clips the global norm of all gradients to the specified value before applying them. This is equivalent to:
+
+```python
+# What happens internally:
+grads = tape.gradient(loss, trainable_variables)
+grads, _ = tf.clip_by_global_norm(grads, clip_norm=1.0)
+optimizer.apply_gradients(zip(grads, trainable_variables))
+```
+
+::: {.callout-warning}
+## Common Pitfall: NaN Losses
+
+If you see NaN losses during training, the most likely causes are:
+
+1. **Learning rate too high:** Reduce it by a factor of 10.
+2. **No gradient clipping:** Set `gradient_clipping=1.0`.
+3. **No return normalization:** Set `normalize_returns=True`.
+4. **Empty buffer:** Make sure you warm-start with random episodes.
+
+The combination of `normalize_returns=True`, `gradient_clipping=1.0`, and a moderate learning rate (4e-3 for CartPole, 3e-4 for Pendulum) is a robust default configuration.
+:::
+
+### Debug Summaries and TensorBoard
+
+TF-Agents can write detailed training summaries to TensorBoard, which is invaluable for debugging:
+
+```{python}
+#| label: code-tensorboard
+#| eval: true
+import tensorflow as tf
+import tempfile
+
+# Create a summary writer (TF-Agents 0.19 has no agent.set_summary_writer)
+log_dir = tempfile.mkdtemp(prefix='reinforce_logs_')
+summary_writer = tf.summary.create_file_writer(log_dir)
+
+tb_actor = actor_distribution_network.ActorDistributionNetwork(
+    train_env.observation_spec(),
+    train_env.action_spec(),
+    fc_layer_params=(64, 64)
+)
+tb_value = value_network.ValueNetwork(
+    train_env.observation_spec(),
+    fc_layer_params=(64, 64)
+)
+
+# Agent with debug summaries enabled
+tb_step = tf.Variable(0, dtype=tf.int64)
+reinforce = reinforce_agent.ReinforceAgent(
+    train_env.time_step_spec(),
+    train_env.action_spec(),
+    actor_network=tb_actor,
+    optimizer=tf.keras.optimizers.Adam(learning_rate=3e-4),
+    value_network=tb_value,
+    gamma=0.99,
+    normalize_returns=True,
+    train_step_counter=tb_step,
+    debug_summaries=True,           # Log observations, actions, rewards
+    summarize_grads_and_vars=True   # Log gradient norms and variable values
+)
+reinforce.initialize()
+
+tb_buffer = tf_uniform_replay_buffer.TFUniformReplayBuffer(
+    data_spec=reinforce.collect_data_spec,
+    batch_size=train_env.batch_size,
+    max_length=2000
+)
+tb_driver = dynamic_episode_driver.DynamicEpisodeDriver(
+    train_env,
+    reinforce.collect_policy,
+    observers=[tb_buffer.add_batch],
+    num_episodes=1
+)
+
+# Write summaries under the default writer context during training
+with summary_writer.as_default():
+    tb_driver.run()
+    experience = tb_buffer.gather_all()
+    loss = reinforce.train(experience).loss
+    print(f"Logged step loss: {float(loss.numpy()):.4f} → {log_dir}")
+# View with: tensorboard --logdir <log_dir>
+```
+
+With `debug_summaries=True`, TensorBoard shows:
+- Distribution of observations
+- Distribution of actions
+- Distribution of rewards
+- Policy entropy over time
+- Value function predictions
+
+With `summarize_grads_and_vars=True`, TensorBoard shows:
+- Gradient norms for each layer
+- Variable values over time
+- Gradient-to-weight ratios
+
+---
+
+## Summary
+
+In this chapter, we explored policy gradient methods using TF-Agents' production-ready components. Here are the key takeaways:
+
+::: {.callout-note}
+## Chapter 7 Key Takeaways
+
+1. **`ActorDistributionNetwork`** is TF-Agents' policy network that outputs probability distributions over actions. For discrete actions, it produces a Categorical distribution. For continuous actions, it produces a Normal distribution with Tanh squashing via `TanhNormalProjectionNetwork`. The `fc_layer_params` pattern lets you specify hidden layers while the output layer is created automatically.
+
+2. **`ReinforceAgent`** implements the REINFORCE algorithm (Monte Carlo Policy Gradient). It collects full episodes, computes discounted returns, and updates the policy to increase the probability of actions that led to good returns. The `value_network` parameter adds a baseline for variance reduction, computing advantages instead of raw returns.
+
+3. **`TFUniformReplayBuffer`** serves a different purpose for on-policy methods than for off-policy methods. Instead of a long-term memory, it's a staging area for collecting episodes from the current policy before training on them.
+
+4. **`DynamicEpisodeDriver`** automates data collection using the observer pattern. It runs the environment, queries the policy, creates trajectories, and calls observers (like `replay_buffer.add_batch`) for each step.
+
+5. **`normalize_returns=True`** is a free variance reduction technique that centers returns around zero and scales them to unit variance, making the optimization landscape much smoother.
+
+6. **`entropy_regularization`** encourages exploration by adding the policy's entropy to the loss, preventing premature convergence to suboptimal behaviors.
+
+7. **`gradient_clipping`** prevents destabilizing updates by capping the global norm of gradients, which is especially important for policy gradient methods where returns can vary wildly.
+
+8. **TF-Agents metrics** (`tf_metrics.AverageReturnMetric`, etc.) and `metric_utils.eager_compute` provide clean evaluation patterns that separate training from assessment.
+:::
+
+### Policy Gradient vs. Value-Based: When to Use Which
+
+| Criterion | Value-Based (DQN) | Policy Gradient (REINFORCE) |
+|-----------|-------------------|---------------------------|
+| Action space | Discrete only | Discrete or continuous |
+| Policy type | Deterministic (greedy) | Stochastic (sampled) |
+| Convergence | Can oscillate | Smoother |
+| Sample efficiency | Higher (off-policy) | Lower (on-policy) |
+| Implementation complexity | Moderate | Low (with TF-Agents) |
+| Best for | Simple discrete control | Continuous control, stochastic strategies |
+
+### Looking Ahead
+
+REINFORCE is the simplest policy gradient method, but it has limitations: high variance (even with baselines), low sample efficiency (on-policy), and slow convergence for complex tasks. In the next chapter, we'll explore **Actor-Critic methods** (A2C, PPO) that combine the best of both worlds --- a policy (actor) that learns what to do and a value function (critic) that provides low-variance, step-by-step feedback. These methods are the foundation of modern reinforcement learning and power everything from robotic manipulation to game-playing AIs.
+
+---
+
+## Exercises
+
+1. **Compare plain REINFORCE vs. REINFORCE with baseline.** Train both versions on CartPole-v1 with identical hyperparameters. Plot the learning curves. How much does the baseline improve convergence speed and stability?
+
+2. **Experiment with `fc_layer_params`.** Try `(32, 32)`, `(64, 64)`, and `(128, 128)` for the actor network on CartPole. How does network size affect training speed and final performance?
+
+3. **Tune entropy regularization.** Train REINFORCE on CartPole with `entropy_regularization` values of 0.0, 0.001, 0.01, and 0.1. How does the entropy coefficient affect exploration and convergence?
+
+4. **Try Pendulum without a baseline.** Remove the `value_network` from the Pendulum agent. How does training change? Why is the baseline more important for continuous control?
+
+5. **Implement evaluation logging.** Modify the training loop to save evaluation results to a CSV file at each evaluation checkpoint. Plot the learning curve using matplotlib.
+
+6. **Experiment with gradient clipping.** Train REINFORCE on CartPole with `gradient_clipping` values of None, 0.5, 1.0, and 5.0. How does clipping affect training stability?
+
+7. **Compare learning rates.** Try learning rates of 1e-3, 4e-3, 1e-2, and 5e-2 for CartPole. Which gives the fastest stable convergence?
+
+8. **Multi-episode collection.** Modify the driver to collect 5 episodes per `run()` call instead of 1. How does this affect the training dynamics and the quality of the gradient estimate?

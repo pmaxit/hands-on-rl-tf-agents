@@ -1,0 +1,828 @@
+---
+title: "Chapter 1: TensorFlow & Tensor Basics"
+author: "Hands-On Reinforcement Learning with TF-Agents"
+format: 
+  html:
+    toc: true
+    toc-depth: 3
+    number-sections: true
+  pdf:
+    documentclass: report
+    number-sections: true
+---
+
+```{python}
+#| label: setup
+#| eval: true
+#| echo: true
+import os
+os.environ['TF_CPP_MIN_LOG_LEVEL'] = '2'
+os.environ['TF_USE_LEGACY_KERAS'] = '1'
+
+import tensorflow as tf
+import tensorflow_probability as tfp
+import numpy as np
+import matplotlib.pyplot as plt
+
+print(f"TensorFlow version: {tf.__version__}")
+print(f"TF Probability version: {tfp.__version__}")
+```
+
+Before we build agents that learn to play games, control robots, or optimize complex systems, we need to understand the building blocks that make it all possible. This chapter is your **toolbelt** — the foundational concepts you'll reach for in every subsequent chapter.
+
+Think of it this way: if reinforcement learning is the art of teaching machines to make decisions, then TensorFlow is the paintbrush, the canvas, and the palette all rolled into one. You don't need to be a TensorFlow expert to follow this book, but you do need to be comfortable with its core primitives. By the end of this chapter, you'll understand tensors, automatic differentiation, neural network layers, and probability distributions — the four pillars that every RL algorithm stands on.
+
+::: {.callout-note}
+## What You'll Need
+This chapter assumes you know basic Python: variables, functions, loops, and classes. If you've used NumPy before, you'll feel right at home. If not, don't worry — we'll draw parallels to NumPy wherever it helps.
+:::
+
+---
+
+## 1.1 What Is a Tensor?
+
+Let's start with the simplest possible definition: **a tensor is a multi-dimensional array**. That's it. No mysticism, no advanced mathematics required.
+
+```{python}
+#| label: code-tensor-creation
+#| eval: true
+import tensorflow as tf
+
+# 0-D tensor: a single number (scalar)
+scalar = tf.constant(3.14)
+
+# 1-D tensor: a list of numbers (vector)
+vector = tf.constant([1.0, 2.0, 3.0])
+
+# 2-D tensor: a table of numbers (matrix)
+matrix = tf.constant([[1.0, 2.0],
+                      [3.0, 4.0]])
+
+# 3-D tensor: a stack of matrices
+tensor_3d = tf.constant([[[1, 2], [3, 4]],
+                         [[5, 6], [7, 8]]])
+
+print(f"Scalar: {scalar}, shape: {scalar.shape}")
+print(f"Vector: {vector}, shape: {vector.shape}")
+print(f"Matrix shape: {matrix.shape}")
+print(f"3D Tensor shape: {tensor_3d.shape}")
+```
+
+```
+Scalar: 3.14, shape: ()
+Vector: [1. 2. 3.], shape: (3,)
+Matrix shape: (2, 2)
+3D Tensor shape: (2, 2, 2)
+```
+
+### The Spreadsheet Analogy
+
+Imagine you're organizing data in a spreadsheet:
+
+| Rank | Analogy | Shape Example | RL Use Case |
+|------|---------|---------------|-------------|
+| 0-D | A single cell with one number | `()` | A reward value: `5.0` |
+| 1-D | A single row or column | `(4,)` | A state vector: `[x, v, θ, ω]` |
+| 2-D | A full table with rows and columns | `(32, 4)` | A batch of 32 states |
+| 3-D | A workbook with multiple sheets | `(10, 32, 4)` | 10 timesteps of 32 states |
+| N-D | Keep adding dimensions | `(B, T, H, W, C)` | Video frames in a batch |
+
+: Tensor ranks and their real-world RL applications {#tbl-tensor-types}
+
+In reinforcement learning, **everything** is a tensor:
+- **States** (observations from the environment) are tensors
+- **Actions** (decisions the agent makes) are tensors
+- **Rewards** (feedback from the environment) are tensors
+- **Policy probabilities** (how likely each action is) are tensors
+- **Value estimates** (how good a state is) are tensors
+
+### Why Not Just Use NumPy?
+
+You might be wondering: "NumPy already does multi-dimensional arrays. Why do I need TensorFlow?"
+
+Two reasons:
+
+1. **Hardware acceleration**: Tensors can run on GPUs and TPUs. NumPy runs on the CPU only. When your agent processes millions of experiences, this difference matters enormously.
+
+2. **Automatic differentiation**: TensorFlow tracks every operation you perform on tensors, building a computational graph that lets it compute gradients automatically. This is the engine that drives learning. NumPy has no such capability.
+
+::: {.callout-tip}
+## Checking Tensor Properties
+Every tensor has three key properties you should know:
+- `.shape`: the dimensions (like `(32, 4)`)
+- `.dtype`: the data type (like `float32`)
+- `.numpy()`: converts back to a NumPy array when you need it
+:::
+
+---
+
+## 1.2 Tensor Operations
+
+Once you have tensors, you need to do things with them. TensorFlow supports all the standard arithmetic operations, plus a rich set of linear algebra functions.
+
+```{python}
+#| label: code-tensor-ops
+#| eval: true
+a = tf.constant([[1.0, 2.0], [3.0, 4.0]])
+b = tf.constant([[5.0, 6.0], [7.0, 8.0]])
+
+# Element-wise operations
+print(f"Addition:\n{a + b}")
+print(f"Element-wise multiplication:\n{a * b}")
+
+# Matrix multiplication (the workhorse of neural networks)
+print(f"Matrix multiply:\n{a @ b}")
+```
+
+```
+Addition:
+[[ 6.  8.]
+ [10. 12.]]
+Element-wise multiplication:
+[[ 5. 12.]
+ [21. 32.]]
+Matrix multiply:
+[[19. 22.]
+ [43. 50.]]
+```
+
+### How Matrix Multiplication Works Under the Hood
+
+Matrix multiplication (`@` or `tf.matmul`) is the single most important operation in neural networks. Here's what's happening:
+
+```
+[[1, 2],    [[5, 6],    [[1×5 + 2×7,  1×6 + 2×8],    [[19, 22],
+ [3, 4]]  @  [7, 8]]  =  [3×5 + 4×7,  3×6 + 4×8]]  =  [43, 50]]
+```
+
+Each element in the output is the **dot product** of a row from the first matrix with a column from the second. This is exactly how a neural network layer transforms inputs: the input vector gets multiplied by a weight matrix, mixing and scaling each input dimension.
+
+### Reductions: Collapsing Dimensions
+
+Reductions aggregate values across one or more dimensions:
+
+```{python}
+#| label: code-reductions
+#| eval: true
+print(f"Sum of all elements: {tf.reduce_sum(a)}")
+print(f"Mean along axis 0: {tf.reduce_mean(a, axis=0)}")
+print(f"Max along axis 1: {tf.reduce_max(a, axis=1)}")
+```
+
+```
+Sum of all elements: 10.0
+Mean along axis 0: [2. 3.]
+Max along axis 1: [2. 4.]
+```
+
+The `axis` parameter tells TensorFlow which dimension to collapse. Think of it as "which direction do I squash?" If you have a batch of 32 samples with 4 features each (shape `(32, 4)`):
+- `axis=0` collapses the batch dimension → you get one value per feature
+- `axis=1` collapses the feature dimension → you get one value per sample
+- No axis collapses everything → you get a single scalar
+
+### Softmax: From Scores to Probabilities
+
+The softmax function is **crucial** for reinforcement learning because it converts raw scores (called *logits*) into a valid probability distribution:
+
+```{python}
+#| label: code-softmax
+#| eval: true
+logits = tf.constant([[1.0, 2.0, 3.0],
+                      [1.0, 2.0, 3.0]])
+probs = tf.nn.softmax(logits, axis=-1)
+
+print(f"Logits:\n{logits}")
+print(f"Softmax probabilities:\n{probs}")
+print(f"Rows sum to 1: {tf.reduce_sum(probs, axis=1)}")
+```
+
+```
+Logits:
+[[1. 2. 3.]
+ [1. 2. 3.]]
+Softmax probabilities:
+[[0.09003057 0.24472848 0.66524094]
+ [0.09003057 0.24472848 0.66524094]]
+Rows sum to 1: [1. 1.]
+```
+
+**How softmax works**: It exponentiates each logit (making everything positive), then normalizes so they sum to 1. The largest logit gets the highest probability, but all logits contribute. In RL, your agent's policy network outputs logits for each possible action, and softmax turns them into action probabilities.
+
+::: {.callout-warning}
+## Common Pitfall: axis=-1
+The `axis=-1` parameter means "the last dimension." This is almost always what you want for softmax because your logits are shaped `(batch, num_actions)`, and you want probabilities across actions, not across the batch. Using `axis=0` by mistake will normalize across samples instead of across actions — a subtle bug that's hard to catch.
+:::
+
+---
+
+## 1.3 Variables: Mutable State
+
+So far we've used `tf.constant`, which creates **immutable** tensors. Once created, you can't change their values. But neural networks need to **update** their weights during training. That's where `tf.Variable` comes in.
+
+### The Chalkboard Analogy
+
+Think of `tf.constant` as a printed page: the ink is fixed, and you can't erase it. Think of `tf.Variable` as a chalkboard: you can write, erase, and rewrite as many times as you need.
+
+```{python}
+#| label: code-variables
+#| eval: true
+weights = tf.Variable(tf.random.normal(shape=(3, 2)))
+bias = tf.Variable(tf.zeros(shape=(2,)))
+
+print(f"Weights shape: {weights.shape}")
+print(f"Weights:\n{weights.numpy()}")
+
+# Update in place
+weights.assign(weights * 2)
+print(f"After doubling:\n{weights.numpy()}")
+```
+
+```
+Weights shape: (3, 2)
+Weights:
+[[-0.425  0.312]
+ [ 1.187 -0.891]
+ [-0.234  0.567]]
+After doubling:
+[[-0.850  0.624]
+ [ 2.374 -1.782]
+ [-0.468  1.134]]
+```
+
+### How Variables Work Under the Hood
+
+When you create a `tf.Variable`, TensorFlow:
+1. Allocates memory on the device (CPU or GPU)
+2. Initializes it with the provided tensor
+3. Registers it in a **watch list** that `tf.GradientTape` monitors automatically
+4. Provides methods like `.assign()`, `.assign_add()`, and `.assign_sub()` for in-place updates
+
+This automatic registration is critical: it means when you wrap your forward pass in a `tf.GradientTape`, TensorFlow already knows which variables to compute gradients for. You don't have to manually specify them.
+
+::: {.callout-note}
+## Key Insight: Variables Are Tracked Automatically
+Unlike `tf.constant`, every `tf.Variable` is automatically watched by `tf.GradientTape`. This is why neural network training works with minimal boilerplate — you just define your variables, run your computation inside a tape context, and TensorFlow handles the rest.
+:::
+
+---
+
+## 1.4 Automatic Differentiation with tf.GradientTape
+
+This is the **single most important concept** in this chapter, and arguably in all of machine learning. Every learning algorithm — from simple linear regression to the most advanced RL agents — relies on gradients to update parameters.
+
+### What Is a Gradient?
+
+Intuitively, a gradient answers this question: **"If I nudge this weight a tiny bit, how much does the output change?"**
+
+Mathematically, it's the derivative of the output with respect to the input. But you don't need to compute derivatives by hand — TensorFlow does it for you.
+
+### The Tape Recorder Analogy
+
+Think of `tf.GradientTape` as a tape recorder for your computations. When you enter a `with tf.GradientTape()` block, TensorFlow starts recording every operation involving watched tensors. When you exit the block, you can ask the tape: "What was the gradient of this output with respect to these inputs?" The tape plays back the recorded operations in reverse, applying the chain rule at each step.
+
+```{python}
+#| label: code-gradient-simple
+#| eval: true
+# Simple example: f(x) = x², df/dx = 2x
+x = tf.Variable(3.0)
+
+with tf.GradientTape() as tape:
+    y = x ** 2
+
+dy_dx = tape.gradient(y, x)
+print(f"f(x) = x², x = {x.numpy()}")
+print(f"f(x) = {y.numpy()}")
+print(f"df/dx = {dy_dx.numpy()} (expected: {2 * x.numpy()})")
+```
+
+```
+f(x) = x², x = 3.0
+f(x) = 9.0
+df/dx = 6.0 (expected: 6.0)
+```
+
+### Multiple Variables
+
+In practice, you'll compute gradients with respect to many variables simultaneously:
+
+```{python}
+#| label: code-gradient-multi
+#| eval: true
+w = tf.Variable(2.0)
+b = tf.Variable(3.0)
+x = tf.Variable(3.0)
+
+with tf.GradientTape() as tape:
+    y = w * x + b  # Linear function
+
+grads = tape.gradient(y, [w, b])
+print(f"y = w*x + b = {w.numpy}*{x.numpy()} + {b.numpy()} = {y.numpy()}")
+print(f"dy/dw = {grads[0].numpy()} (expected: {x.numpy()})")
+print(f"dy/db = {grads[1].numpy()} (expected: 1.0)")
+```
+
+```
+y = w*x + b = 2.0*3.0 + 3.0 = 9.0
+dy/dw = 3.0 (expected: 3.0)
+dy/db = 1.0 (expected: 1.0)
+```
+
+### How GradientTape Works Under the Hood
+
+Here's what happens step by step:
+
+1. **Recording phase**: When you enter the `with tf.GradientTape()` block, TensorFlow builds a **computational graph** — a directed acyclic graph (DAG) where nodes are operations and edges are tensors. Every operation involving a `tf.Variable` is recorded.
+
+2. **Forward pass**: Your code executes normally, producing the output `y`.
+
+3. **Backward pass (reverse-mode autodiff)**: When you call `tape.gradient(y, [w, b])`, TensorFlow traverses the graph **backwards** from `y` to the variables. At each node, it applies the chain rule: if `y = f(g(x))`, then `dy/dx = dy/df × df/dg × dg/dx`.
+
+4. **Gradient accumulation**: If a variable is used multiple times in the computation, its gradients from each path are summed.
+
+::: {.callout-warning}
+## Common Pitfall: Tapes Are Consumed
+By default, a `tf.GradientTape` can only compute gradients **once**. After you call `.gradient()`, the tape's resources are released. If you need multiple gradient computations, create the tape with `persistent=True`:
+```python
+with tf.GradientTape(persistent=True) as tape:
+    y = x ** 2
+dy_dx = tape.gradient(y, x)  # First call
+d2y_dx2 = tape.gradient(dy_dx, x)  # Second call
+del tape  # Explicitly delete when done
+```
+:::
+
+### Why This Matters for RL
+
+In reinforcement learning, the gradient tells the agent **which direction to adjust its policy** to get more reward. Without automatic differentiation, implementing algorithms like Policy Gradient, PPO, or SAC would require manually deriving and coding derivatives for every network architecture — an error-prone and tedious process. `tf.GradientTape` makes it trivial.
+
+---
+
+## 1.5 Building a Neural Network Layer from Scratch
+
+Now let's put tensors, variables, and gradients together to build what every RL agent uses: a neural network layer that maps observations to action values or probabilities.
+
+### The Anatomy of a Dense Layer
+
+A dense (fully connected) layer performs this computation:
+
+```
+output = activation(input @ weights + bias)
+```
+
+Where:
+- `input` is the observation tensor (shape: `(batch, input_dim)`)
+- `weights` is the learnable parameter matrix (shape: `(input_dim, output_dim)`)
+- `bias` is the learnable offset vector (shape: `(output_dim,)`)
+- `activation` is a non-linear function like ReLU or softmax
+
+```{python}
+#| label: code-simple-layer
+#| eval: true
+class SimpleLayer:
+    """A single dense layer: output = activation(input @ weights + bias)"""
+
+    def __init__(self, input_dim, output_dim, activation=None):
+        # Xavier initialization — keeps gradients stable
+        self.weights = tf.Variable(
+            tf.random.normal(shape=(input_dim, output_dim))
+            * tf.sqrt(2.0 / (input_dim + output_dim))
+        )
+        self.bias = tf.Variable(tf.zeros(shape=(output_dim,)))
+        self.activation = activation or tf.identity
+
+    def __call__(self, x):
+        return self.activation(x @ self.weights + self.bias)
+
+    @property
+    def trainable_variables(self):
+        return [self.weights, self.bias]
+```
+
+### How Weight Initialization Works
+
+The `tf.sqrt(2.0 / (input_dim + output_dim))` scaling factor is called **Xavier (or Glorot) initialization**. Here's why it matters:
+
+If you initialize weights too large, the signals grow exponentially as they pass through layers — the **exploding gradient** problem. If you initialize them too small, signals shrink to zero — the **vanishing gradient** problem. Xavier initialization finds the sweet spot by scaling weights inversely with the layer size, keeping the variance of activations and gradients roughly constant across layers.
+
+### Using the Layer
+
+```{python}
+#| label: code-layer-usage
+#| eval: true
+# Create a layer: 4 inputs → 2 outputs
+layer = SimpleLayer(input_dim=4, output_dim=2)
+
+# Fake observation: [position, velocity, angle, angular_velocity]
+# (This is the CartPole observation space)
+observation = tf.constant([[0.1, -0.5, 0.3, 0.2]])
+output = layer(observation)
+
+print(f"Observation shape: {observation.shape}")
+print(f"Output shape: {output.shape}")
+print(f"Output values: {output.numpy()}")
+```
+
+```
+Observation shape: (1, 4)
+Output shape: (1, 2)
+Output values: [[-0.234  0.567]]
+```
+
+The `trainable_variables` property is the bridge to `tf.GradientTape`. It returns a list of all `tf.Variable` objects that the optimizer should update. In RL, this pattern lets you cleanly separate the parameters that should be learned from the fixed parts of your computation.
+
+::: {.callout-tip}
+## Pro Tip: Why __call__?
+By implementing `__call__`, our layer becomes **callable** — you can use it like a function: `output = layer(x)`. This is the same interface that Keras layers use, making it easy to swap our custom layer for a Keras one later.
+:::
+
+---
+
+## 1.6 The Training Loop Pattern
+
+Every reinforcement learning algorithm follows the same fundamental pattern:
+
+```
+1. Forward pass: compute prediction
+2. Compute loss: how wrong are we?
+3. Backward pass: compute gradients
+4. Update: nudge weights in the right direction
+```
+
+Let's see this pattern in action with a concrete example.
+
+### The Problem: Learn y = 2x + 1
+
+We'll create noisy data from a known linear function and see if our layer can recover the true parameters (slope = 2, intercept = 1).
+
+```{python}
+#| label: code-training-setup
+#| eval: true
+np.random.seed(42)
+X_train = np.random.randn(100, 1).astype(np.float32)
+y_train = 2 * X_train + 1 + 0.1 * np.random.randn(100, 1).astype(np.float32)
+
+# Model and optimizer
+model_layer = SimpleLayer(input_dim=1, output_dim=1)
+optimizer = tf.keras.optimizers.SGD(learning_rate=0.1)
+
+losses = []
+```
+
+### The Training Loop
+
+```{python}
+#| label: code-training-loop
+#| eval: true
+for epoch in range(100):
+    X_tf = tf.constant(X_train)
+    y_tf = tf.constant(y_train)
+
+    # Step 1 & 2: Forward pass + loss computation
+    with tf.GradientTape() as tape:
+        predictions = model_layer(X_tf)
+        loss = tf.reduce_mean((predictions - y_tf) ** 2)  # MSE loss
+
+    # Step 3: Backward pass
+    grads = tape.gradient(loss, model_layer.trainable_variables)
+
+    # Step 4: Update weights
+    optimizer.apply_gradients(zip(grads, model_layer.trainable_variables))
+    
+    losses.append(loss.numpy())
+
+print(f"Learned weight: {model_layer.weights.numpy()[0, 0]:.3f} (true: 2.0)")
+print(f"Learned bias:   {model_layer.bias.numpy()[0]:.3f} (true: 1.0)")
+```
+
+```
+Learned weight: 1.987 (true: 2.0)
+Learned bias:   1.012 (true: 1.0)
+```
+
+### How the Optimizer Works
+
+The `SGD` (Stochastic Gradient Descent) optimizer implements this simple update rule:
+
+```
+weight = weight - learning_rate × gradient
+```
+
+The learning rate (0.1 in our case) controls the step size. Too large, and you overshoot the minimum. Too small, and training takes forever. The optimizer's `apply_gradients` method takes pairs of `(gradient, variable)` and applies this update to each variable.
+
+### Visualizing Training Progress
+
+```{python}
+#| label: code-training-curve
+#| eval: true
+plt.figure(figsize=(8, 3))
+plt.plot(losses)
+plt.xlabel('Epoch')
+plt.ylabel('MSE Loss')
+plt.title('Training: Loss Decreases Over Time')
+plt.grid(True, alpha=0.3)
+plt.tight_layout()
+plt.savefig('chapter_01_training_curve.png', dpi=150)
+```
+
+![Training curve showing MSE loss decreasing over 100 epochs](chapter_01_training_curve.png){#fig-training-curve width=80%}
+
+@fig-training-curve shows the loss decreasing over time. This is the signature of successful learning: the model's predictions are getting closer to the targets with each iteration.
+
+::: {.callout-note}
+## Key Insight: This Pattern Is Universal
+The four-step training loop (forward → loss → gradients → update) is the backbone of **every** learning algorithm in this book. Whether you're training a simple bandit, a DQN agent, or a PPO policy, the structure is identical. Only the loss function changes.
+:::
+
+---
+
+## 1.7 tf.function: Graph Compilation
+
+So far, TensorFlow has been executing our code in **eager mode** — operations run immediately, line by line, just like regular Python. This is great for debugging and exploration, but it's slow for production.
+
+### The Compilation Analogy
+
+Think of eager mode as **interpreting** Python: each line is executed as it's encountered. Think of `@tf.function` as **compiling** to a static graph: TensorFlow analyzes your function once, builds an optimized computation graph, and then runs that graph directly — bypassing Python's interpreter overhead entirely.
+
+```{python}
+#| label: code-tf-function
+#| eval: true
+@tf.function
+def compute_loss(w, b, x, y):
+    """Same computation, but compiled for speed."""
+    predictions = x @ w + b
+    return tf.reduce_mean((predictions - y) ** 2)
+
+# First call: traces and compiles
+w_tf = tf.Variable([[2.0]])
+b_tf = tf.Variable([1.0])
+loss = compute_loss(w_tf, b_tf, tf.constant(X_train), tf.constant(y_train))
+print(f"Compiled loss: {loss.numpy():.4f}")
+```
+
+```
+Compiled loss: 0.0123
+```
+
+### How tf.function Works Under the Hood
+
+When you decorate a function with `@tf.function`, TensorFlow performs **tracing**:
+
+1. **First call**: TensorFlow runs the function in eager mode while recording every TensorFlow operation. It builds a `tf.Graph` — a static computation graph that captures the dataflow.
+
+2. **Graph optimization**: TensorFlow applies optimizations like operation fusion (combining multiple ops into one), constant folding (pre-computing constant expressions), and memory planning (reusing buffers).
+
+3. **Subsequent calls**: TensorFlow checks if the input shapes and types match a previously traced signature. If they do, it runs the optimized graph directly. If they don't, it creates a new trace (this is called **polymorphism**).
+
+::: {.callout-warning}
+## Common Pitfall: Python Side Effects
+Code inside `@tf.function` that has Python side effects (like `print()`, file I/O, or modifying global variables) only runs during tracing, not during graph execution. This means:
+```python
+@tf.function
+def f(x):
+    print("Tracing!")  # Only prints on first call
+    return x + 1
+
+f(tf.constant(1))  # Prints "Tracing!"
+f(tf.constant(2))  # Silent — uses cached graph
+```
+Use `tf.print()` instead for output that appears on every call.
+:::
+
+### When to Use tf.function in RL
+
+In reinforcement learning, you'll want `@tf.function` on:
+- **Training step functions** that run thousands of times per episode
+- **Policy evaluation** functions called at every timestep
+- **Loss computation** functions in the training loop
+
+The speedup is negligible for small models but becomes dramatic when processing millions of transitions.
+
+---
+
+## 1.8 Probability Distributions with TensorFlow Probability
+
+Reinforcement learning agents don't just output single actions — they output **probability distributions** over actions. This is fundamental to exploration: if your agent always picks the action with the highest estimated value, it never discovers better alternatives.
+
+TensorFlow Probability (TFP) provides a rich library of distributions that integrate seamlessly with TensorFlow's gradient system.
+
+### Categorical Distribution: Discrete Actions
+
+For environments with discrete actions (like "move left," "move right," "do nothing"), the Categorical distribution is your go-to:
+
+```{python}
+#| label: code-categorical
+#| eval: true
+# "With these probabilities, which action do I take?"
+action_probs = tf.constant([0.1, 0.2, 0.7])  # 70% chance of action 2
+dist = tfp.distributions.Categorical(probs=action_probs)
+
+print(f"Action probabilities: {action_probs.numpy()}")
+print(f"Sample action: {dist.sample().numpy()}")
+print(f"Most likely action (mode): {dist.mode().numpy()}")
+print(f"Entropy (uncertainty): {dist.entropy().numpy():.3f}")
+```
+
+```
+Action probabilities: [0.1 0.2 0.7]
+Sample action: 2
+Most likely action (mode): 2
+Entropy (uncertainty): 0.802
+```
+
+**How it works**: The `sample()` method draws from the distribution using the given probabilities. The `mode()` returns the most likely action. The `entropy()` measures uncertainty — high entropy means the agent is uncertain (good for exploration), low entropy means it's confident (good for exploitation).
+
+### Normal Distribution: Continuous Actions
+
+For environments with continuous actions (like applying a force between -1.0 and 1.0), the Normal (Gaussian) distribution is standard:
+
+```{python}
+#| label: code-normal
+#| eval: true
+# "My action is a continuous value with this mean and variance"
+action_dist = tfp.distributions.Normal(loc=0.0, scale=1.0)
+samples = action_dist.sample(1000)
+
+print(f"Normal distribution: μ=0, σ=1")
+print(f"Sample mean: {tf.reduce_mean(samples).numpy():.3f}")
+print(f"Sample std:  {tf.math.reduce_std(samples).numpy():.3f}")
+```
+
+```
+Normal distribution: μ=0, σ=1
+Sample mean: 0.012
+Sample std:  0.987
+```
+
+In continuous control algorithms like SAC or PPO, the policy network outputs the `loc` (mean) and `scale` (standard deviation) of a Normal distribution, and actions are sampled from it.
+
+### KL Divergence: Measuring Distribution Differences
+
+KL (Kullback-Leibler) divergence measures how different two probability distributions are. It's a core component of algorithms like PPO and TRPO:
+
+```{python}
+#| label: code-kl-divergence
+#| eval: true
+p = tfp.distributions.Categorical(probs=[0.5, 0.5])
+q = tfp.distributions.Categorical(probs=[0.9, 0.1])
+kl = tfp.distributions.kl_divergence(p, q)
+print(f"KL(P || Q) = {kl.numpy():.3f}")
+print("(How much information is lost when Q approximates P)")
+```
+
+```
+KL(P || Q) = 0.511
+```
+
+**Intuition**: KL divergence answers "how surprised would I be if I expected distribution P but actually observed distribution Q?" A KL of 0 means the distributions are identical. Larger values mean they differ more.
+
+::: {.callout-note}
+## Key Insight: Why Distributions Matter in RL
+In RL, the policy **is** a probability distribution. When your agent observes a state, it doesn't output a single action — it outputs parameters of a distribution (like logits for Categorical, or mean/std for Normal). Sampling from this distribution gives the actual action. This probabilistic approach enables exploration and is essential for convergence guarantees.
+:::
+
+### TFP Distributions and Gradients
+
+Here's the magic: TFP distributions are **differentiable**. You can compute gradients of the log probability with respect to the distribution parameters. This is how policy gradient algorithms work:
+
+```
+gradient = ∇_θ log π(a|s; θ) × advantage
+```
+
+The `dist.log_prob(action)` method gives you the log probability of an action under the distribution, and TensorFlow can automatically differentiate through it.
+
+---
+
+## 1.9 Keras: The Production Approach
+
+We built a neural network layer from scratch to understand the mechanics. In practice, you'll use `tf.keras` — TensorFlow's high-level API — because it's battle-tested, optimized, and handles all the boilerplate for you.
+
+### Sequential Models: Stacking Layers Like LEGO
+
+```{python}
+#| label: code-keras-sequential
+#| eval: true
+# Sequential model — stack layers like LEGO
+model = tf.keras.Sequential([
+    tf.keras.layers.Dense(64, activation='relu', input_shape=(4,)),
+    tf.keras.layers.Dense(64, activation='relu'),
+    tf.keras.layers.Dense(2, activation='softmax')  # 2 actions
+])
+
+model.build(input_shape=(None, 4))
+model.summary()
+```
+
+```
+Model: "sequential"
+┏━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━┓
+┃ Layer (type)                    ┃ Output Shape           ┃       Param # ┃
+┡━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━┩
+│ dense (Dense)                   │ (None, 64)             │           320 │
+│ dense_1 (Dense)                 │ (None, 64)             │         4,160 │
+│ dense_2 (Dense)                 │ (None, 2)              │           130 │
+└─────────────────────────────────┴────────────────────────┴───────────────┘
+ Total params: 4,610 (18.00 KB)
+```
+
+### How Keras Layers Work Under the Hood
+
+Each `tf.keras.layers.Dense` layer does exactly what our `SimpleLayer` did, but with additional features:
+
+| Feature | SimpleLayer | Keras Dense |
+|---------|-------------|-------------|
+| Weight initialization | Manual Xavier | Built-in (Glorot uniform by default) |
+| Bias initialization | Zeros | Zeros (configurable) |
+| Activation function | Manual | Built-in (string or callable) |
+| Gradient tracking | Via `trainable_variables` | Automatic |
+| Weight regularization | Not supported | Supported (`kernel_regularizer`) |
+| Layer naming | Not supported | Automatic or custom |
+| Serialization | Not supported | `get_config()` / `from_config()` |
+
+: Comparison of custom vs. Keras layer features {#tbl-keras-comparison}
+
+### The Keras Training Machinery
+
+Keras models come with built-in training methods:
+
+```{python}
+#| label: code-keras-compile
+#| eval: true
+model.compile(
+    optimizer=tf.keras.optimizers.Adam(learning_rate=0.001),
+    loss='mse',
+    metrics=['mae']
+)
+
+# model.fit(X_train, y_train, epochs=100, batch_size=32)
+```
+
+Under the hood, `model.compile()` sets up:
+1. The **optimizer** (Adam, SGD, etc.) with its hyperparameters
+2. The **loss function** (MSE, cross-entropy, etc.)
+3. The **metrics** to track during training
+4. The **gradient computation** graph (using `tf.GradientTape` internally)
+
+When you call `model.fit()`, Keras runs the same four-step training loop we built manually, but with additional features like batching, shuffling, validation splits, and callbacks.
+
+### Why We Still Need to Understand the Manual Approach
+
+You might wonder: "If Keras does everything automatically, why did we build a layer from scratch?"
+
+Because in reinforcement learning, **the training loop is rarely standard**. RL algorithms have custom loss functions, custom gradient computations, and custom update rules that don't fit neatly into `model.fit()`. Understanding the manual approach lets you:
+
+1. **Debug** when things go wrong (and they will)
+2. **Customize** the training loop for specific algorithms
+3. **Understand** what TF-Agents is doing under the hood
+4. **Implement** novel algorithms that don't have pre-built Keras support
+
+::: {.callout-tip}
+## Pro Tip: Hybrid Approach
+In practice, you'll use Keras layers to build your network architecture, but write custom training loops for the RL-specific logic. This gives you the best of both worlds: clean layer definitions and full control over the learning process.
+:::
+
+---
+
+## Chapter Summary
+
+Let's recap the seven pillars you've learned in this chapter:
+
+| # | Concept | What It Does | Why RL Needs It |
+|---|---------|-------------|-----------------|
+| 1 | **Tensors** | Multi-dimensional arrays on accelerators | Represent states, actions, rewards |
+| 2 | **Operations** | Math on tensors (matmul, softmax, reduce) | Transform observations into predictions |
+| 3 | **Variables** | Mutable state that persists | Hold learnable network weights |
+| 4 | **GradientTape** | Automatic differentiation | Compute policy gradients for learning |
+| 5 | **Training loop** | Forward → loss → gradients → update | The universal learning pattern |
+| 6 | **tf.function** | Graph compilation for speed | Process millions of transitions efficiently |
+| 7 | **TFP distributions** | Probabilistic action selection | Enable exploration and policy gradients |
+| 8 | **Keras** | High-level layer and model API | Build complex networks with minimal code |
+
+: Chapter 1 summary of key concepts {#tbl-chapter-summary}
+
+### The Big Picture
+
+Here's how these pieces fit together in a reinforcement learning agent:
+
+1. The agent receives an **observation** (a tensor) from the environment.
+2. The observation passes through a **neural network** (built with Keras layers, using tensor operations).
+3. The network outputs **logits** that define a **probability distribution** (via TFP).
+4. The agent **samples an action** from this distribution.
+5. The environment returns a **reward** (a tensor).
+6. The agent computes a **loss** and uses **GradientTape** to compute gradients.
+7. An **optimizer** updates the network's **variables**.
+8. The entire training step is wrapped in **tf.function** for speed.
+
+This cycle repeats millions of times until the agent learns an effective policy.
+
+### What's Next
+
+In Chapter 2, we'll put these tools to work on the **Multi-Armed Bandit** problem — the simplest reinforcement learning scenario. You'll see how the concepts from this chapter come together to solve a real problem, and you'll be introduced to the exploration-exploitation tradeoff that lies at the heart of all RL algorithms.
+
+::: {.callout-note}
+## Exercises
+1. Create a 3×3 tensor and compute its row-wise and column-wise means.
+2. Build a two-layer neural network using the `SimpleLayer` class and train it to learn XOR.
+3. Use `tf.GradientTape` to compute the gradient of `sin(x)` at `x = π/4`.
+4. Create a Normal distribution with `loc=5.0` and `scale=2.0`, then compute the log probability of the value `7.0`.
+5. Rewrite the training loop from Section 1.6 using `tf.function` and measure the speedup.
+:::

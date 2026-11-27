@@ -1,0 +1,1142 @@
+---
+title: "Chapter 2: The Multi-Armed Bandit Problem"
+author: "Hands-On Reinforcement Learning with TF-Agents"
+format: 
+  html:
+    toc: true
+    toc-depth: 3
+    number-sections: true
+  pdf:
+    documentclass: report
+    number-sections: true
+---
+
+## Introduction
+
+If reinforcement learning were a language, the multi-armed bandit would be its alphabet. Before you can speak in full sentences—before you can navigate mazes, play Atari games, or control robots—you need to understand the simplest possible setting in which an agent must learn from experience. That setting is the multi-armed bandit problem.
+
+This chapter does three things. First, it builds your intuition for the exploration-exploitation dilemma, the single most important idea in all of reinforcement learning. Second, it walks you through three concrete strategies—random, epsilon-greedy, and upper confidence bound—and shows you exactly how they behave. Third, it connects every concept back to TF-Agents, so you can see how the bandit intuition you build here will serve you when we reach full Markov decision processes in later chapters.
+
+By the end of this chapter, you will understand why every RL agent—from the simplest tabular learner to the most sophisticated deep policy gradient method—must solve the same fundamental problem: how to balance earning rewards now against learning about the world for later.
+
+---
+
+## 2.1 The Casino Analogy
+
+Imagine you walk into a casino and find a row of slot machines. Each machine has a lever (an "arm") that you can pull. When you pull the arm, the machine dispenses a reward—some amount of money. But here is the catch: you do not know which machine pays out the most. Each machine has its own hidden probability distribution over rewards, and your only way of learning about these distributions is by pulling arms and observing what comes out.
+
+This is the **multi-armed bandit problem**. The name comes from the image of a gambler facing a row of "one-armed bandits" (slot machines), trying to figure out which one is the most generous while simultaneously trying to maximize their winnings.
+
+::: {.callout-note}
+### Why "Bandit"?
+
+The term "one-armed bandit" is old casino slang for a slot machine. "One-armed" refers to the lever on the side, and "bandit" because, over time, these machines tend to take your money. A *multi-armed* bandit is simply a row of them—a whole lineup of machines you can choose among.
+:::
+
+### 2.1.1 The Formal Setup
+
+Let us translate the casino picture into mathematics. Suppose there are $K$ arms (slot machines). Each arm $a \in \{1, 2, \ldots, K\}$ has an unknown expected reward $\mu_a = \mathbb{E}[R \mid A = a]$. When you pull arm $a$, you receive a stochastic reward $R$ drawn from that arm's distribution.
+
+Your goal is simple: **maximize the total reward you collect over a sequence of pulls**.
+
+That is the entire problem. There are no states to track. No transitions to model. No delayed consequences. You pull an arm, you get a reward, and you repeat. This makes the bandit problem the simplest possible reinforcement learning scenario—one where the environment has no memory and no state dynamics.
+
+::: {.callout-tip}
+### Key Insight: No State Transitions
+
+The defining feature that separates bandit problems from full reinforcement learning is the absence of state transitions. In a bandit, the world looks the same at every time step. There is only the choice of which arm to pull. In full RL (which we cover starting in Chapter 3), pulling a lever might change the state of the world, which in turn changes what rewards are available. Bandits strip away that complexity so we can focus on the core dilemma: exploration versus exploitation.
+:::
+
+### 2.1.2 A Concrete Example
+
+Suppose there are four slot machines. Their true (but unknown to you) expected payouts are:
+
+| Arm | True Mean Reward | Reward Distribution |
+|-----|-----------------|---------------------|
+| 1   | 1.0             | $\mathcal{N}(1.0, 1.0)$ |
+| 2   | 0.5             | $\mathcal{N}(0.5, 1.0)$ |
+| 3   | 2.5             | $\mathcal{N}(2.5, 1.0)$ |
+| 4   | 1.5             | $\mathcal{N}(1.5, 1.0)$ |
+
+Arm 3 is the best—it pays out an average of 2.5 per pull. But you do not know this. All you see is noisy samples. Pull arm 3 once and you might get 1.8. Pull arm 1 once and you might get 2.1. The noise makes it hard to tell which arm is truly best, especially early on.
+
+```{python}
+#| label: code-bandit-environment
+#| eval: true
+import tensorflow as tf
+import numpy as np
+
+class BanditEnvironment:
+    """A simple K-armed bandit environment with Gaussian rewards."""
+    
+    def __init__(self, k=4, true_means=None, seed=42):
+        self.k = k
+        self.rng = np.random.RandomState(seed)
+        
+        if true_means is None:
+            # Default: sample true means from a standard normal
+            self.true_means = self.rng.randn(k)
+        else:
+            self.true_means = np.array(true_means)
+        
+        # All arms have unit variance Gaussian noise
+        self.reward_std = 1.0
+    
+    def pull(self, action):
+        """Pull arm `action` and return a noisy reward."""
+        assert 0 <= action < self.k, f"Action must be in [0, {self.k})"
+        mean = self.true_means[action]
+        reward = self.rng.normal(mean, self.reward_std)
+        return reward
+    
+    def optimal_action(self):
+        """Return the index of the best arm."""
+        return int(np.argmax(self.true_means))
+
+# Create a 4-armed bandit with known means for reproducibility
+env = BanditEnvironment(k=4, true_means=[1.0, 0.5, 2.5, 1.5])
+print(f"True means: {env.true_means}")
+print(f"Optimal arm: {env.optimal_action()}")
+```
+
+### 2.1.3 Real-World Applications
+
+The bandit problem is not just a casino thought experiment. It appears everywhere decisions must be made under uncertainty:
+
+**A/B Testing and Clinical Trials.** Suppose a pharmaceutical company is testing three different drug dosages. Each patient assigned to a suboptimal dosage is a patient who receives less effective treatment. A bandit algorithm can dynamically shift more patients toward the better-performing dosages as evidence accumulates, rather than committing to a fixed split.
+
+**Online Advertising.** A website must decide which ad to show to a visitor. Each ad has an unknown click-through rate. Showing the wrong ad costs revenue. The bandit framework lets the system learn which ads perform best while minimizing lost clicks during the learning process.
+
+**Recommendation Systems.** Netflix must choose which thumbnail to display for a movie. Each thumbnail variant is an "arm." The reward is whether the user clicks and watches. The system must explore different thumbnails to learn preferences while exploiting the best-known thumbnail to maximize engagement.
+
+**Network Routing.** A data center must choose among multiple paths to route traffic. Each path has unknown and time-varying latency. The bandit formulation helps the router discover fast paths without sending too much traffic through slow ones during exploration.
+
+::: {.callout-warning}
+### Bandits Are Everywhere
+
+Whenever you face a set of choices with unknown outcomes, and each choice gives you feedback that you can use to improve future decisions, you are facing a bandit problem. The simplicity of the model is its strength—it captures the essence of learning from experience without the complexity of state dynamics.
+:::
+
+---
+
+## 2.2 The Exploration-Exploitation Dilemma
+
+Here is the fundamental tension at the heart of the bandit problem, and at the heart of all reinforcement learning:
+
+> **Should you pull the arm that has looked best so far (exploitation), or should you try a different arm that might be even better (exploration)?**
+
+This is the **exploration-exploitation dilemma**. It is the reason reinforcement learning is hard. It is the reason you cannot simply pick the best action once and stick with it forever. And it is the reason that every RL algorithm—from the simplest epsilon-greedy policy to the most sophisticated actor-critic method—must include some mechanism for trading off these two competing objectives.
+
+### 2.2.1 Earning Versus Learning
+
+Think of it this way: **exploitation is about earning; exploration is about learning**.
+
+When you exploit, you use what you already know to get the best reward you can right now. When you explore, you sacrifice some immediate reward to gather information that might help you earn more later.
+
+The tension is unavoidable because information has value. If you never explore, you might spend your entire life pulling a mediocre arm, never discovering that a better one exists. But if you explore too much, you waste pulls on bad arms long after you should have figured out which one is best.
+
+::: {.callout-note}
+### The Dilemma in One Sentence
+
+You cannot earn and learn at the same time—every pull is either a bet on what you know, or an investment in what you might discover.
+:::
+
+### 2.2.2 Why This Appears in Every RL Algorithm
+
+The exploration-exploitation dilemma does not disappear when we move from bandits to full reinforcement learning. It only gets more complicated.
+
+In a full MDP (Markov Decision Process), the agent must decide not only which action to take but also which *states* to visit. Exploring a new state might reveal a high-reward region of the environment, but getting there might require passing through low-reward states. The dilemma scales up: it is no longer just about which arm to pull, but about which path to take through a vast state space.
+
+Every RL algorithm handles this dilemma differently:
+
+| Algorithm Family | Exploration Mechanism |
+|-----------------|----------------------|
+| Epsilon-greedy | Random actions with probability $\epsilon$ |
+| UCB | Optimistic bonus for uncertain actions |
+| Thompson Sampling | Bayesian posterior sampling |
+| Policy Gradient | Stochastic policy (entropy regularization) |
+| DQN | Epsilon-greedy on Q-values + replay buffer diversity |
+| PPO | Clipped policy updates + entropy bonus |
+
+But the underlying tension is always the same: the agent must sometimes do things that do not look optimal in the short term in order to discover better long-term strategies.
+
+::: {.callout-tip}
+### Preview: TF-Agents and the Dilemma
+
+In TF-Agents, this dilemma is reflected in the distinction between `collect_policy` and `policy`. The `collect_policy` is the agent's behavior policy—it includes exploration. The `policy` is the greedy (or near-greedy) policy used at evaluation time. This design pattern appears in every TF-Agents agent, from DQN to PPO, and it traces directly back to the exploration-exploitation tradeoff we study in this chapter.
+:::
+
+---
+
+## 2.3 Random Strategy (Baseline)
+
+Let us start with the simplest possible strategy: **pick an arm at random, every time**.
+
+This is the dumbest approach you could take. It requires no memory, no learning, and no intelligence. You just close your eyes and pull a random lever.
+
+### 2.3.1 How It Works
+
+At each time step $t$, the random strategy selects an arm uniformly at random:
+
+$$A_t \sim \text{Uniform}(\{1, 2, \ldots, K\})$$
+
+That is it. No history. No estimates. No adaptation.
+
+### 2.3.2 Why It Never Learns
+
+The random strategy never learns because it never updates its beliefs. It treats every time step as if it were the first. Even after pulling arm 3 a hundred times and seeing it pay out an average of 2.5, the random strategy still gives arm 2 (which averages 0.5) the same 25% chance of being selected.
+
+This means the random strategy's average reward converges to the average of all arm means:
+
+$$\mathbb{E}[R_{\text{random}}] = \frac{1}{K} \sum_{a=1}^{K} \mu_a$$
+
+In our example with means [1.0, 0.5, 2.5, 1.5], the random strategy earns an average of $(1.0 + 0.5 + 2.5 + 1.5) / 4 = 1.375$ per pull. The optimal strategy, by contrast, earns 2.5 per pull. The random strategy leaves more than 40% of potential reward on the table.
+
+### 2.3.3 Why We Still Care
+
+Despite being terrible, the random strategy serves an important purpose: **it is a baseline**. Any learning algorithm worth its salt should outperform random selection. If your sophisticated deep RL agent cannot beat random arm selection on a four-armed bandit, something is very wrong.
+
+```{python}
+#| label: code-random-strategy
+#| eval: true
+class RandomAgent:
+    """The simplest possible agent: pick arms uniformly at random."""
+    
+    def __init__(self, k):
+        self.k = k
+    
+    def select_action(self):
+        """Return a random action in [0, k)."""
+        return np.random.randint(0, self.k)
+    
+    def update(self, action, reward):
+        """Random agent does not learn."""
+        pass
+
+# Run the random strategy
+def run_experiment(agent, env, num_steps=1000):
+    """Run an agent in the environment and return cumulative rewards."""
+    rewards = np.zeros(num_steps)
+    actions = np.zeros(num_steps, dtype=int)
+    
+    for t in range(num_steps):
+        action = agent.select_action()
+        reward = env.pull(action)
+        agent.update(action, reward)
+        rewards[t] = reward
+        actions[t] = action
+    
+    return rewards, actions
+
+# Compare random to optimal
+env = BanditEnvironment(k=4, true_means=[1.0, 0.5, 2.5, 1.5])
+random_agent = RandomAgent(k=4)
+rewards, _ = run_experiment(random_agent, env, num_steps=1000)
+
+print(f"Random strategy average reward: {rewards.mean():.3f}")
+print(f"Optimal strategy average reward: {env.true_means.max():.3f}")
+```
+
+::: {.callout-warning}
+### The Random Ceiling
+
+The random strategy's performance is a hard ceiling—it cannot improve no matter how many pulls you give it. This is why we say the random strategy "never learns." Learning requires updating your behavior based on experience, and the random strategy ignores experience entirely.
+:::
+
+---
+
+## 2.4 Epsilon-Greedy Strategy
+
+Now we arrive at the workhorse of reinforcement learning exploration: **epsilon-greedy**.
+
+If you learn only one exploration strategy in your entire RL career, make it this one. Epsilon-greedy is simple, effective, and appears in virtually every RL algorithm you will encounter. It is the default exploration method in DQN, and variants of it appear in nearly every practical RL system.
+
+### 2.4.1 The Idea
+
+Epsilon-greedy is beautifully simple. At each time step, you flip a biased coin:
+
+- With probability $1 - \epsilon$, you **exploit**: choose the arm with the highest estimated value.
+- With probability $\epsilon$, you **explore**: choose a random arm.
+
+That is the entire algorithm. One parameter, $\epsilon$, controls the balance between exploration and exploitation.
+
+When $\epsilon = 0$, the agent is purely greedy—it always picks the arm it currently believes is best. When $\epsilon = 1$, the agent is purely random—it behaves exactly like the random strategy from the previous section. For values in between, the agent mostly exploits but occasionally explores.
+
+::: {.callout-note}
+### Choosing Epsilon
+
+A typical value for $\epsilon$ is 0.1, meaning the agent explores 10% of the time and exploits 90% of the time. But the best choice depends on the problem. If the arms are very different (easy problem), a small $\epsilon$ works fine. If the arms are close together (hard problem), you may need more exploration to distinguish them.
+
+In practice, many algorithms use **epsilon decay**: start with a high $\epsilon$ (e.g., 1.0) and gradually reduce it over time. This makes sense intuitively—you need more exploration early when you know nothing, and less exploration later when you have learned which arm is best.
+:::
+
+### 2.4.2 Maintaining Value Estimates
+
+To implement epsilon-greedy, the agent must maintain an estimate $Q_t(a)$ of the expected reward for each arm $a$ at each time step $t$. The most natural estimate is the **sample average**:
+
+$$Q_t(a) = \frac{\text{sum of rewards when arm } a \text{ was chosen}}{\text{number of times arm } a \text{ was chosen}}$$
+
+If an arm has never been pulled, we initialize its estimate to some default value (often 0, or optimistically high to encourage initial exploration).
+
+### 2.4.3 The Incremental Update Formula
+
+Computing the sample average by storing all past rewards is wasteful. Instead, we can update our estimate incrementally each time we receive a new reward. The incremental update formula is:
+
+$$Q_{n+1} = Q_n + \frac{1}{n} \big(R_n - Q_n\big)$$
+
+where $Q_n$ is the current estimate after $n$ pulls, $R_n$ is the reward just received, and $Q_{n+1}$ is the updated estimate.
+
+Let us unpack why this formula works. The term $(R_n - Q_n)$ is the **error**—the difference between what we just observed and what we expected. If the reward was better than expected, the error is positive and we increase our estimate. If the reward was worse, the error is negative and we decrease our estimate.
+
+The factor $\frac{1}{n}$ is the **step size**. Early on, when $n$ is small, each new reward has a large impact on the estimate. Later, when $n$ is large, new rewards have less impact. This is exactly what we want: early observations should shape our beliefs strongly, while later observations fine-tune them.
+
+::: {.callout-tip}
+### Running Average Intuition
+
+Think of the incremental update as a running average that gets more stable over time. Imagine you are estimating the average height of people in a room. The first person you measure heavily influences your estimate. By the time you have measured 100 people, one more person barely moves the needle. That is exactly what $\frac{1}{n}$ does—it makes the estimate converge as more data arrives.
+:::
+
+### 2.4.4 Constant Step Size Variant
+
+There is an important variant of the incremental update that uses a **constant step size** $\alpha$ instead of $\frac{1}{n}$:
+
+$$Q_{n+1} = Q_n + \alpha \big(R_n - Q_n\big)$$
+
+This is useful in **non-stationary** environments, where the true arm means change over time. With $\frac{1}{n}$, old rewards eventually have negligible influence, which is correct for stationary problems. But if the world is changing, you want recent rewards to matter more than old ones. A constant $\alpha$ (e.g., 0.1) gives more weight to recent experience, allowing the estimates to track changes in the environment.
+
+### 2.4.5 Implementation
+
+```{python}
+#| label: code-epsilon-greedy-agent
+#| eval: true
+class EpsilonGreedyAgent:
+    """Epsilon-greedy agent with incremental value updates."""
+    
+    def __init__(self, k, epsilon=0.1, initial_value=0.0, step_size=None):
+        self.k = k
+        self.epsilon = epsilon
+        self.q_values = np.full(k, initial_value)  # Estimated values
+        self.action_counts = np.zeros(k)           # How many times each arm pulled
+        self.step_size = step_size                  # None means 1/n
+    
+    def select_action(self):
+        """Epsilon-greedy action selection."""
+        if np.random.random() < self.epsilon:
+            # Explore: random action
+            return np.random.randint(0, self.k)
+        else:
+            # Exploit: best known action
+            return int(np.argmax(self.q_values))
+    
+    def update(self, action, reward):
+        """Incremental update of the value estimate."""
+        self.action_counts[action] += 1
+        n = self.action_counts[action]
+        
+        if self.step_size is not None:
+            # Constant step size (for non-stationary problems)
+            alpha = self.step_size
+        else:
+            # Sample average step size
+            alpha = 1.0 / n
+        
+        # Incremental update: Q_new = Q_old + alpha * (reward - Q_old)
+        self.q_values[action] += alpha * (reward - self.q_values[action])
+    
+    def get_estimates(self):
+        """Return current value estimates."""
+        return self.q_values.copy()
+```
+
+### 2.4.6 Epsilon Decay
+
+A common improvement is to let $\epsilon$ decay over time:
+
+```{python}
+#| label: code-epsilon-decay
+#| eval: true
+class EpsilonDecayAgent(EpsilonGreedyAgent):
+    """Epsilon-greedy agent with decaying exploration rate."""
+    
+    def __init__(self, k, initial_epsilon=1.0, final_epsilon=0.01, 
+                 decay_rate=0.999, **kwargs):
+        super().__init__(k, epsilon=initial_epsilon, **kwargs)
+        self.initial_epsilon = initial_epsilon
+        self.final_epsilon = final_epsilon
+        self.decay_rate = decay_rate
+        self.total_steps = 0
+    
+    def select_action(self):
+        """Select action with current epsilon."""
+        if np.random.random() < self.epsilon:
+            return np.random.randint(0, self.k)
+        return int(np.argmax(self.q_values))
+    
+    def update(self, action, reward):
+        """Update and decay epsilon."""
+        super().update(action, reward)
+        self.total_steps += 1
+        # Decay epsilon toward its minimum value
+        self.epsilon = max(
+            self.final_epsilon,
+            self.epsilon * self.decay_rate
+        )
+```
+
+::: {.callout-note}
+### Why Epsilon Decay Works
+
+Epsilon decay mirrors how humans learn. When you visit a new city, you try many different restaurants (high exploration). After a few months, you have found your favorites and mostly return to them (low exploration). Epsilon decay formalizes this intuition: explore widely at first, then gradually focus on what works.
+:::
+
+### 2.4.7 Performance
+
+On our four-armed bandit with means [1.0, 0.5, 2.5, 1.5], epsilon-greedy with $\epsilon = 0.1$ typically converges to an average reward of approximately 2.3-2.4 per pull after a few hundred steps—much better than the random strategy's 1.375, though still slightly below the optimal 2.5.
+
+The gap between epsilon-greedy and optimal comes from the fact that epsilon-greedy continues to explore forever. Even after it has identified arm 3 as the best, it still pulls the other arms 10% of the time (with $\epsilon = 0.1$). This is the price of exploration: you occasionally sacrifice reward to confirm that you have not missed something better.
+
+---
+
+## 2.5 Upper Confidence Bound (UCB)
+
+Epsilon-greedy explores, but it explores **blindly**. When it decides to explore, it picks an arm at random, with no regard for which arms are uncertain and which are well-understood. It is like a tourist who, instead of visiting the museums they have not yet seen, randomly picks a street corner to stand on.
+
+**Upper Confidence Bound (UCB)** fixes this by making exploration **intelligent**. Instead of flipping a coin to decide whether to explore, UCB always chooses the arm with the highest *upper confidence bound*—an optimistic estimate of how good each arm might be.
+
+### 2.5.1 Optimism in the Face of Uncertainty
+
+The core idea of UCB is simple: **be optimistic about uncertain arms**.
+
+For each arm, UCB maintains two quantities:
+1. The estimated value $Q(a)$ (the sample average, just like epsilon-greedy).
+2. A **confidence bonus** $U(a)$ that depends on how uncertain we are about that arm.
+
+The agent then selects the arm with the highest $Q(a) + U(a)$. Arms that have been pulled many times have small confidence bonuses (we are confident in our estimate). Arms that have been pulled few times have large confidence bonuses (they might be great—we just do not know yet).
+
+::: {.callout-tip}
+### The UCB Intuition
+
+Imagine two arms. Arm A has been pulled 100 times and averages 2.0. Arm B has been pulled once and returned 1.5. Epsilon-greedy would say "arm A is better" and mostly exploit. UCB says "arm A averages 2.0, and we are confident. Arm B averages 1.5, but we barely know anything about it—it could be amazing. Let us try it."
+
+UCB is the cautious explorer who checks every trail on the map, not just the one the last hiker recommended.
+:::
+
+### 2.5.2 The UCB1 Formula
+
+The most common version of UCB, called UCB1, uses the following confidence bonus:
+
+$$U_t(a) = c \sqrt{\frac{\ln t}{N_t(a)}}$$
+
+where:
+- $t$ is the total number of pulls so far,
+- $N_t(a)$ is the number of times arm $a$ has been pulled,
+- $c$ is a hyperparameter controlling the degree of exploration (typically $c = \sqrt{2}$).
+
+The full UCB1 selection rule is:
+
+$$A_t = \arg\max_a \left[ Q_t(a) + c \sqrt{\frac{\ln t}{N_t(a)}} \right]$$
+
+Let us understand why this formula makes sense:
+
+1. **$\ln t$ grows slowly.** As time goes on, the bonus for all arms increases, but very slowly (logarithmically). This ensures that even well-explored arms get revisited occasionally.
+
+2. **$N_t(a)$ in the denominator.** Arms that have been pulled many times get a smaller bonus. This is the key: UCB naturally reduces exploration of arms it understands well.
+
+3. **The square root.** The bonus scales with the standard deviation of the estimate, which decreases as $1/\sqrt{N}$. This comes from concentration inequalities (Hoeffding's inequality) that bound how far the sample average can be from the true mean.
+
+### 2.5.3 Why UCB's Exploration Is "Intelligent"
+
+Compare UCB's exploration to epsilon-greedy's:
+
+| Property | Epsilon-Greedy | UCB |
+|----------|---------------|-----|
+| Exploration target | Random arm | Uncertain arm |
+| Exploration schedule | Fixed ($\epsilon$) | Adaptive (depends on $N_t(a)$) |
+| Wasted exploration | Yes (explores good arms too) | No (focuses on uncertain arms) |
+| Theoretical guarantee | None | logarithmic regret bound |
+| Tuning parameter | $\epsilon$ | $c$ |
+
+UCB's exploration is "intelligent" because it is **directed**. It does not waste pulls exploring arms it already understands well. Instead, it focuses exploration on the arms where it has the most to learn.
+
+::: {.callout-warning}
+### UCB Is Not Always Better
+
+UCB's theoretical guarantees are beautiful, but in practice, epsilon-greedy often performs just as well or better, especially with epsilon decay. UCB's confidence bonus can be overly aggressive in some settings, and the $\ln t$ term means it never fully stops exploring. For many practical problems, the simplicity and tunability of epsilon-greedy makes it the preferred choice. UCB is important to understand because it represents a principled approach to exploration—one that has influenced the design of many modern algorithms.
+:::
+
+### 2.5.4 Implementation
+
+```{python}
+#| label: code-ucb-agent
+#| eval: true
+class UCBAgent:
+    """Upper Confidence Bound (UCB1) agent."""
+    
+    def __init__(self, k, c=2.0):
+        self.k = k
+        self.c = c  # Exploration parameter
+        self.q_values = np.zeros(k)
+        self.action_counts = np.zeros(k)
+        self.total_pulls = 0
+    
+    def select_action(self):
+        """Select arm with highest UCB value."""
+        self.total_pulls += 1
+        
+        # Pull each arm at least once initially
+        if self.total_pulls <= self.k:
+            return self.total_pulls - 1
+        
+        # Compute UCB for each arm
+        ucb_values = np.zeros(self.k)
+        for a in range(self.k):
+            if self.action_counts[a] == 0:
+                ucb_values[a] = float('inf')  # Ensure untried arms are selected
+            else:
+                confidence_bonus = self.c * np.sqrt(
+                    np.log(self.total_pulls) / self.action_counts[a]
+                )
+                ucb_values[a] = self.q_values[a] + confidence_bonus
+        
+        return int(np.argmax(ucb_values))
+    
+    def update(self, action, reward):
+        """Incremental update of value estimate."""
+        self.action_counts[action] += 1
+        n = self.action_counts[action]
+        alpha = 1.0 / n
+        self.q_values[action] += alpha * (reward - self.q_values[action])
+```
+
+---
+
+## 2.6 Regret Analysis
+
+So far we have compared strategies by their average reward. But there is a more informative way to measure performance: **regret**.
+
+### 2.6.1 What Is Regret?
+
+Regret answers the question: **"How much did you lose by not knowing the best arm from the start?"**
+
+Formally, the regret after $T$ pulls is:
+
+$$\text{Regret}(T) = T \cdot \mu^* - \sum_{t=1}^{T} \mathbb{E}[R_t]$$
+
+where $\mu^* = \max_a \mu_a$ is the expected reward of the best arm, and $\mathbb{E}[R_t]$ is the expected reward received at time $t$.
+
+In other words, regret is the difference between what you *could have earned* (if you had known the best arm from the beginning) and what you *actually earned*.
+
+::: {.callout-note}
+### Regret as Opportunity Cost
+
+Think of regret as opportunity cost. If the best arm pays 2.5 per pull and your strategy averages 2.0 per pull over 1000 pulls, your regret is $(2.5 - 2.0) \times 1000 = 500$. You lost 500 units of reward by not knowing the best arm immediately.
+
+A good learning algorithm minimizes regret—it learns quickly enough that the gap between "what could have been" and "what was" stays small.
+:::
+
+### 2.6.2 Sublinear Regret and Why It Matters
+
+The key property we want from a learning algorithm is **sublinear regret**:
+
+$$\text{Regret}(T) = o(T)$$
+
+This means that regret grows slower than linearly with time. If regret is sublinear, then the *average regret per step* goes to zero as $T \to \infty$:
+
+$$\lim_{T \to \infty} \frac{\text{Regret}(T)}{T} = 0$$
+
+This is exactly what we want: as the agent learns more, it makes fewer mistakes, and the rate at which it makes mistakes decreases over time.
+
+| Strategy | Regret Growth | Sublinear? |
+|----------|--------------|------------|
+| Random | $\Theta(T)$ | No |
+| Pure Greedy | $\Theta(T)$ (can lock onto wrong arm) | No |
+| Epsilon-Greedy | $O(T)$ with fixed $\epsilon$; $O(\log T)$ with decay | With decay: Yes |
+| UCB1 | $O(\log T)$ | Yes |
+| Thompson Sampling | $O(\log T)$ | Yes |
+
+::: {.callout-warning}
+### Linear Regret Means No Learning
+
+If regret grows linearly with time, the strategy is not learning. The random strategy has linear regret because it makes the same mistakes forever—it never improves. Pure greedy (always picking the currently best-looking arm) can also have linear regret if it locks onto a suboptimal arm early and never explores away from it. Sublinear regret is the mathematical signature of learning.
+:::
+
+### 2.6.3 Theoretical Bounds
+
+The multi-armed bandit literature provides precise theoretical bounds on regret for different strategies:
+
+**UCB1 Regret Bound.** Lai and Robbins (1985) proved a lower bound on the regret of any consistent strategy:
+
+$$\text{Regret}(T) \geq \sum_{a: \mu_a < \mu^*} \frac{\Delta_a}{d(\mu_a, \mu^*)} \ln T$$
+
+where $\Delta_a = \mu^* - \mu_a$ is the gap between the optimal arm and arm $a$, and $d(\cdot, \cdot)$ is the KL divergence.
+
+Auer, Cesa-Bianchi, and Fischer (2002) showed that UCB1 achieves:
+
+$$\text{Regret}(T) \leq \sum_{a: \mu_a < \mu^*} \left[ \frac{8}{\Delta_a} \ln T + \left(1 + \frac{\pi^2}{3}\right) \Delta_a \right]$$
+
+This is $O(\log T)$ regret, which matches the lower bound up to constants. In other words, UCB1 is *nearly optimal* in terms of regret.
+
+**Epsilon-Greedy Regret.** With a fixed $\epsilon$, epsilon-greedy has linear regret because it explores forever. However, with an appropriate decay schedule ($\epsilon_t \propto 1/t$), epsilon-greedy can also achieve logarithmic regret, though the constants are worse than UCB1.
+
+**Thompson Sampling Regret.** Thompson Sampling (which we will cover in a later chapter) also achieves $O(\log T)$ regret and often outperforms UCB1 in practice, despite having been proposed over 80 years ago (Thompson, 1933).
+
+### 2.6.4 Visualizing Regret
+
+```{python}
+#| label: code-regret-comparison
+#| eval: true
+import copy
+import matplotlib.pyplot as plt
+
+def compute_regret(rewards, optimal_mean, num_steps):
+    """Compute cumulative regret over time."""
+    cumulative_regret = np.zeros(num_steps)
+    running_total = 0.0
+    for t in range(num_steps):
+        running_total += (optimal_mean - rewards[t])
+        cumulative_regret[t] = running_total
+    return cumulative_regret
+
+# Run comparison across strategies
+def compare_strategies(env, agents, num_steps=1000, num_runs=100):
+    """Compare multiple strategies averaged over multiple runs."""
+    all_regrets = {name: np.zeros(num_steps) for name in agents}
+    
+    for run in range(num_runs):
+        # Reinitialize environment with fresh noise each run
+        run_env = BanditEnvironment(
+            k=env.k, true_means=env.true_means, seed=run
+        )
+        
+        for name, agent in agents.items():
+            # Fresh clone per run — do not rebuild via vars(agent), which
+            # includes learned state (q_values, counts) that __init__ rejects
+            agent_copy = copy.deepcopy(agent)
+            rewards, _ = run_experiment(agent_copy, run_env, num_steps)
+            regret = compute_regret(rewards, run_env.true_means.max(), num_steps)
+            all_regrets[name] += regret
+    
+    # Average over runs
+    for name in all_regrets:
+        all_regrets[name] /= num_runs
+    
+    return all_regrets
+
+# Example usage
+env = BanditEnvironment(k=4, true_means=[1.0, 0.5, 2.5, 1.5])
+agents = {
+    'Random': RandomAgent(k=4),
+    'Epsilon-Greedy (0.1)': EpsilonGreedyAgent(k=4, epsilon=0.1),
+    'Epsilon-Greedy (0.01)': EpsilonGreedyAgent(k=4, epsilon=0.01),
+    'UCB (c=2)': UCBAgent(k=4, c=2.0),
+}
+
+regrets = compare_strategies(env, agents, num_steps=1000, num_runs=20)
+
+plt.figure(figsize=(10, 6))
+for name, regret in regrets.items():
+    plt.plot(regret, label=name)
+plt.xlabel('Time Step')
+plt.ylabel('Cumulative Regret')
+plt.title('Regret Comparison Across Strategies')
+plt.legend()
+plt.grid(True, alpha=0.3)
+plt.show()
+```
+
+The regret plot tells a clear story. The random strategy's regret grows linearly—it never stops making mistakes. Epsilon-greedy with fixed $\epsilon$ also grows linearly (though with a smaller slope). UCB's regret curve bends downward, growing logarithmically—evidence that it is learning and making fewer mistakes over time.
+
+---
+
+## 2.7 TensorFlow Implementation
+
+So far we have used NumPy for our implementations. But the whole point of this book is to build reinforcement learning systems with TensorFlow and TF-Agents. Let us now reimplement the epsilon-greedy agent using TensorFlow primitives, which will prepare us for the TF-Agents implementations in later chapters.
+
+### 2.7.1 Why TensorFlow for Bandits?
+
+You might wonder: why use TensorFlow for such a simple problem? The answer has several parts:
+
+1. **GPU acceleration.** When you have thousands of arms (as in recommendation systems), TensorFlow can parallelize computations across GPUs.
+2. **Graph compilation.** Using `@tf.function`, TensorFlow compiles your Python code into an optimized computation graph, which runs faster than pure Python.
+3. **Differentiability.** When we move to gradient-based methods (policy gradients, actor-critic), we need automatic differentiation, which TensorFlow provides.
+4. **TF-Agents compatibility.** TF-Agents is built on TensorFlow. Understanding how to implement bandit algorithms in TensorFlow prepares you for understanding TF-Agents agents.
+
+### 2.7.2 tf.Variable for Mutable State
+
+In NumPy, we used regular arrays to store value estimates and action counts. In TensorFlow, we use `tf.Variable` for mutable state that persists across function calls:
+
+```{python}
+#| label: code-tf-variable-state
+#| eval: true
+import tensorflow as tf
+
+class TFBanditAgent:
+    """Epsilon-greedy bandit agent using TensorFlow."""
+    
+    def __init__(self, k, epsilon=0.1, initial_value=0.0):
+        self.k = k
+        self.epsilon = epsilon
+        
+        # tf.Variable for mutable state that persists across calls
+        self.q_values = tf.Variable(
+            tf.fill([k], tf.constant(initial_value, dtype=tf.float32)),
+            name='q_values',
+            trainable=False  # We update manually, not via gradients
+        )
+        self.action_counts = tf.Variable(
+            tf.zeros([k], dtype=tf.float32),
+            name='action_counts',
+            trainable=False
+        )
+        self.total_steps = tf.Variable(
+            0, dtype=tf.int32, name='total_steps', trainable=False
+        )
+    
+    @tf.function
+    def select_action(self):
+        """Epsilon-greedy action selection using tf.cond."""
+        # Generate a random number to decide explore vs exploit
+        explore = tf.random.uniform([]) < self.epsilon
+        
+        # tf.cond for conditional logic in graph mode
+        action = tf.cond(
+            explore,
+            lambda: tf.random.uniform([], minval=0, maxval=self.k, dtype=tf.int32),
+            lambda: tf.argmax(self.q_values, output_type=tf.int32)
+        )
+        return action
+    
+    @tf.function
+    def update(self, action, reward):
+        """Incremental update using scatter operations."""
+        # Increment the count for the chosen action
+        new_count = tf.tensor_scatter_nd_add(
+            self.action_counts,
+            indices=[[action]],
+            updates=[1.0]
+        )
+        self.action_counts.assign(new_count)
+        
+        # Compute step size (1/n)
+        n = new_count[action]
+        alpha = 1.0 / n
+        
+        # Update Q-value: Q[action] += alpha * (reward - Q[action])
+        error = reward - self.q_values[action]
+        new_q = tf.tensor_scatter_nd_add(
+            self.q_values,
+            indices=[[action]],
+            updates=[alpha * error]
+        )
+        self.q_values.assign(new_q)
+        
+        # Increment total steps
+        self.total_steps.assign_add(1)
+
+# Quick smoke test
+_demo_agent = TFBanditAgent(k=4, epsilon=0.1)
+_a = _demo_agent.select_action()
+_demo_agent.update(_a, tf.constant(1.0))
+print(f"Selected action={int(_a.numpy())}, Q={_demo_agent.q_values.numpy()}")
+```
+
+### 2.7.3 Understanding tf.cond
+
+The `tf.cond` function is TensorFlow's way of expressing conditional logic inside a computation graph. In eager mode (the default in TensorFlow 2.x), you could just use a regular Python `if` statement. But when you decorate a function with `@tf.function`, TensorFlow traces the function and builds a static graph—and Python `if` statements do not work inside graphs because the graph needs to represent *both* branches.
+
+`tf.cond` solves this by taking three arguments:
+1. A boolean condition.
+2. A function to call if the condition is true.
+3. A function to call if the condition is false.
+
+```{python}
+#| label: code-tf-cond-example
+#| eval: true
+# tf.cond example
+x = tf.constant(5)
+result = tf.cond(
+    x > 3,
+    lambda: tf.constant("big"),
+    lambda: tf.constant("small")
+)
+print(result.numpy())  # b'big'
+```
+
+::: {.callout-note}
+### Why Lambda Functions?
+
+The lambda functions are required because `tf.cond` needs to be able to trace both branches of the conditional independently. If you passed the result directly (e.g., `tf.constant("big")` instead of `lambda: tf.constant("big")`), TensorFlow would evaluate both branches eagerly, defeating the purpose of the conditional.
+:::
+
+### 2.7.4 Scatter Operations for Efficient Updates
+
+When you need to update specific elements of a tensor, `tf.tensor_scatter_nd_add` is the right tool. It creates a new tensor with the specified updates applied, which is necessary because tensors are immutable in TensorFlow.
+
+For bandit updates, we only need to modify one element of the Q-value array (the one corresponding to the chosen action). Scatter operations do this efficiently without copying the entire array:
+
+```{python}
+#| label: code-scatter-update
+#| eval: true
+# Scatter update example
+values = tf.Variable([0.0, 0.0, 0.0, 0.0])
+action = tf.constant(2)
+update_value = tf.constant(0.5)
+
+new_values = tf.tensor_scatter_nd_add(
+    values,
+    indices=[[action]],
+    updates=[update_value]
+)
+values.assign(new_values)
+print(values.numpy())  # [0.  0.  0.5 0. ]
+```
+
+### 2.7.5 @tf.function for Graph Compilation
+
+The `@tf.function` decorator tells TensorFlow to trace the function and compile it into a computation graph. The first time the function is called, TensorFlow traces the execution and builds the graph. Subsequent calls use the compiled graph, which is faster.
+
+```{python}
+#| label: code-tf-function-benchmark
+#| eval: true
+import time
+
+# Without @tf.function
+def slow_update(agent, action, reward):
+    """Python-loop version (no graph compilation)."""
+    agent.action_counts[action] += 1
+    n = agent.action_counts[action]
+    alpha = 1.0 / n
+    agent.q_values[action] += alpha * (reward - agent.q_values[action])
+
+# With @tf.function
+@tf.function
+def fast_update(agent, action, reward):
+    """Graph-compiled version."""
+    new_count = tf.tensor_scatter_nd_add(
+        agent.action_counts, [[action]], [1.0]
+    )
+    agent.action_counts.assign(new_count)
+    n = new_count[action]
+    alpha = 1.0 / n
+    error = reward - agent.q_values[action]
+    new_q = tf.tensor_scatter_nd_add(
+        agent.q_values, [[action]], [alpha * error]
+    )
+    agent.q_values.assign(new_q)
+
+# Benchmark
+agent = TFBanditAgent(k=4)
+action = tf.constant(1)
+reward = tf.constant(2.5)
+
+# Warm up the graph
+fast_update(agent, action, reward)
+
+# Time the compiled version
+start = time.time()
+for _ in range(10000):
+    fast_update(agent, action, reward)
+print(f"Compiled: {time.time() - start:.4f}s")
+
+# Time the uncompiled version
+agent2 = TFBanditAgent(k=4)
+start = time.time()
+for _ in range(10000):
+    slow_update(agent2, 1, 2.5)
+print(f"Uncompiled: {time.time() - start:.4f}s")
+```
+
+::: {.callout-tip}
+### When to Use @tf.function
+
+Use `@tf.function` when:
+- Your function will be called many times (e.g., in a training loop).
+- Your function contains TensorFlow operations that benefit from graph optimization.
+- You want to export your model for serving (SavedModel requires `@tf.function`).
+
+Do not use `@tf.function` when:
+- Your function is called only a few times (tracing overhead dominates).
+- Your function contains Python side effects (printing, file I/O) that you need to see on every call.
+- You are debugging and need to step through the code.
+:::
+
+### 2.7.6 Batched TensorFlow Implementation
+
+In practice, TF-Agents agents process batches of experiences, not single transitions. Let us implement a batched version of the bandit agent:
+
+```{python}
+#| label: code-batched-tf-agent
+#| eval: true
+class BatchedTFBanditAgent:
+    """Batched epsilon-greedy agent for parallel environments."""
+    
+    def __init__(self, k, num_parallel, epsilon=0.1):
+        self.k = k
+        self.num_parallel = num_parallel
+        self.epsilon = epsilon
+        
+        self.q_values = tf.Variable(
+            tf.zeros([num_parallel, k], dtype=tf.float32),
+            trainable=False
+        )
+        self.action_counts = tf.Variable(
+            tf.zeros([num_parallel, k], dtype=tf.float32),
+            trainable=False
+        )
+    
+    @tf.function
+    def select_actions(self):
+        """Select actions for all parallel environments."""
+        # Random actions for exploration
+        random_actions = tf.random.uniform(
+            [self.num_parallel], minval=0, maxval=self.k, dtype=tf.int32
+        )
+        
+        # Greedy actions for exploitation
+        greedy_actions = tf.argmax(self.q_values, axis=1, output_type=tf.int32)
+        
+        # Decide which environments explore vs exploit
+        explore_mask = tf.random.uniform([self.num_parallel]) < self.epsilon
+        
+        # Select actions based on mask
+        actions = tf.where(explore_mask, random_actions, greedy_actions)
+        return actions
+    
+    @tf.function
+    def update(self, actions, rewards):
+        """Update Q-values for a batch of actions and rewards."""
+        batch_size = tf.shape(actions)[0]
+        
+        # Create one-hot encoding of actions for scatter
+        one_hot = tf.one_hot(actions, self.k, dtype=tf.float32)
+        
+        # Increment counts
+        new_counts = self.action_counts + one_hot
+        self.action_counts.assign(new_counts)
+        
+        # Compute step sizes (1/n for each action)
+        n = tf.reduce_sum(one_hot * new_counts, axis=1)  # count for chosen action
+        alpha = 1.0 / n  # shape: [batch_size]
+        
+        # Compute TD errors
+        # Gather current Q-values for chosen actions
+        chosen_q = tf.reduce_sum(self.q_values * one_hot, axis=1)  # [batch_size]
+        errors = rewards - chosen_q  # [batch_size]
+        
+        # Update Q-values
+        # Scale errors by alpha and spread across the one-hot
+        updates = tf.expand_dims(alpha * errors, axis=1) * one_hot  # [batch_size, k]
+        new_q = self.q_values + tf.reduce_sum(updates, axis=0)  # [k]
+        
+        # For parallel envs, we need per-environment Q-values
+        # This simplified version shares Q-values across environments
+        self.q_values.assign(self.q_values + tf.reduce_mean(updates, axis=0))
+```
+
+---
+
+## 2.8 Connecting to TF-Agents
+
+Now we come to the most important section of this chapter: connecting the bandit intuition you have built to the TF-Agents library. Every concept in this chapter has a direct analogue in TF-Agents, and understanding these connections will make the rest of this book much easier.
+
+### 2.8.1 How Bandit Concepts Appear in TF-Agents Agents
+
+TF-Agents is designed around the full reinforcement learning setting (MDPs with states, actions, transitions, and rewards). But the bandit problem is a special case of an MDP—one with a single state and no transitions. Many of the design decisions in TF-Agents trace directly back to the bandit concepts we have studied.
+
+| Bandit Concept | TF-Agents Analogue |
+|---------------|-------------------|
+| Value estimate $Q(a)$ | Q-network output (in DQN) |
+| Epsilon-greedy selection | `epsilon_greedy` policy in DqnAgent |
+| Exploration parameter $\epsilon$ | `epsilon` and `epsilon_decay` in DqnAgent |
+| Incremental update | TD learning in Q-network updates |
+| Regret | Evaluation metrics (average return) |
+| collect_policy | Exploration policy with epsilon-greedy |
+| policy | Greedy policy for evaluation |
+
+### 2.8.2 Epsilon-Greedy in DqnAgent
+
+The `DqnAgent` in TF-Agents uses epsilon-greedy exploration by default. Here is how you create one:
+
+```{python}
+#| label: code-tf-agents-dqn-epsilon
+#| eval: true
+import os
+os.environ.setdefault('TF_CPP_MIN_LOG_LEVEL', '2')
+os.environ.setdefault('TF_USE_LEGACY_KERAS', '1')
+
+import tensorflow as tf
+from tf_agents.environments import suite_gym, tf_py_environment
+from tf_agents.agents.dqn import dqn_agent
+from tf_agents.networks import q_network
+from tf_agents.utils import common
+
+# CartPole is a full MDP, but DqnAgent still uses the same
+# epsilon-greedy idea we studied for bandits.
+env = tf_py_environment.TFPyEnvironment(suite_gym.load('CartPole-v1'))
+
+q_net = q_network.QNetwork(
+    env.observation_spec(),
+    env.action_spec(),
+    fc_layer_params=(64, 64),
+)
+
+agent = dqn_agent.DqnAgent(
+    time_step_spec=env.time_step_spec(),
+    action_spec=env.action_spec(),
+    q_network=q_net,
+    optimizer=tf.keras.optimizers.Adam(1e-3),
+    epsilon_greedy=0.1,  # same epsilon as Section 2.4
+    td_errors_loss_fn=common.element_wise_squared_loss,
+    train_step_counter=tf.Variable(0),
+)
+agent.initialize()
+print(f"Collect policy: {type(agent.collect_policy).__name__}")
+print(f"Eval policy: {type(agent.policy).__name__}")
+```
+
+The `epsilon_greedy` parameter in `DqnAgent` is exactly the same $\epsilon$ we studied in Section 2.4. The agent uses it to decide whether to take a random action (explore) or the action with the highest Q-value (exploit) during data collection.
+
+### 2.8.3 The collect_policy vs policy Distinction
+
+This is perhaps the most important design pattern in TF-Agents, and it traces directly back to the exploration-exploitation dilemma:
+
+```{python}
+#| label: code-collect-vs-policy
+#| eval: true
+# Every TF-Agents agent has two policies:
+
+# collect_policy: includes exploration (used during training)
+collect_policy = agent.collect_policy
+
+# policy: greedy (used during evaluation/deployment)
+policy = agent.policy
+
+time_step = env.reset()
+print(f"Collect action: {collect_policy.action(time_step).action.numpy()}")
+print(f"Eval action: {policy.action(time_step).action.numpy()}")
+```
+
+The `collect_policy` is the agent's **behavior policy**—it includes whatever exploration mechanism the agent uses (epsilon-greedy for DQN, stochastic sampling for policy gradient methods, etc.). This is the policy used when collecting experience from the environment during training.
+
+The `policy` is the agent's **target policy**—it is the greedy (or near-greedy) version that selects the best action according to what the agent has learned. This is the policy used during evaluation and deployment.
+
+::: {.callout-note}
+### Why Two Policies?
+
+The separation of `collect_policy` and `policy` reflects the exploration-exploitation dilemma at the architectural level. During training, you want to explore to discover better strategies. During evaluation, you want to exploit what you have learned to get the best possible performance. TF-Agents makes this distinction explicit, which is cleaner than having a single policy with a "training mode" flag.
+:::
+
+### 2.8.4 The Exploration-Exploitation Tradeoff in Every Agent
+
+Every TF-Agents agent must handle exploration-exploitation, but they do it differently:
+
+**DqnAgent**: Uses epsilon-greedy on Q-values. The `collect_policy` adds random action selection with probability $\epsilon$.
+
+**DdpgAgent** (Deep Deterministic Policy Gradient): Uses action noise (Ornstein-Uhlenbeck process or Gaussian noise) added to the deterministic policy output. This is a form of exploration in continuous action spaces where epsilon-greedy does not apply.
+
+**PPOAgent** (Proximal Policy Optimization): Uses a stochastic policy with an entropy bonus in the loss function. The entropy bonus encourages the policy to remain uncertain (high entropy), which naturally leads to exploration.
+
+**ReinforceAgent** (REINFORCE / Policy Gradient): Uses a stochastic policy. Exploration comes from the randomness inherent in sampling from the policy distribution.
+
+Despite these differences, the underlying principle is the same: **the agent must sometimes take actions that are not currently believed to be optimal in order to discover better actions**.
+
+### 2.8.5 A Complete TF-Agents Bandit Example
+
+TF-Agents actually includes a dedicated bandits API (`tf_agents.bandits`), which we will explore in depth later. But for now, let us see how a standard DQN agent solves a bandit problem:
+
+```{python}
+#| label: code-tf-agents-bandit-example
+#| eval: true
+import numpy as np
+from tf_agents.environments import py_environment, tf_py_environment
+from tf_agents.specs import array_spec
+from tf_agents.trajectories import time_step as ts
+
+class BanditPyEnv(py_environment.PyEnvironment):
+    """A proper TF-Agents PyEnvironment for a K-armed Gaussian bandit."""
+
+    def __init__(self, true_means=(1.0, 0.5, 2.5, 1.5)):
+        self._true_means = np.asarray(true_means, dtype=np.float32)
+        self._k = len(self._true_means)
+        self._action_spec = array_spec.BoundedArraySpec(
+            shape=(), dtype=np.int32, minimum=0, maximum=self._k - 1, name='action'
+        )
+        self._observation_spec = array_spec.ArraySpec(
+            shape=(1,), dtype=np.float32, name='observation'
+        )
+        self._episode_ended = False
+
+    def action_spec(self):
+        return self._action_spec
+
+    def observation_spec(self):
+        return self._observation_spec
+
+    def _reset(self):
+        self._episode_ended = False
+        return ts.restart(np.zeros((1,), dtype=np.float32))
+
+    def _step(self, action):
+        if self._episode_ended:
+            return self.reset()
+        reward = np.float32(np.random.normal(self._true_means[int(action)], 1.0))
+        # Bandit: one pull per episode
+        self._episode_ended = True
+        return ts.termination(np.zeros((1,), dtype=np.float32), reward)
+
+bandit_env = tf_py_environment.TFPyEnvironment(
+    BanditPyEnv(true_means=[1.0, 0.5, 2.5, 1.5])
+)
+time_step = bandit_env.reset()
+action = tf.constant([2], dtype=tf.int32)  # pull the best arm
+next_step = bandit_env.step(action)
+print(f"Pulled arm 2, reward={next_step.reward.numpy()[0]:.3f}")
+print(f"Observation/action specs: {bandit_env.observation_spec()}, {bandit_env.action_spec()}")
+```
+
+### 2.8.6 What Comes Next
+
+The bandit problem is the simplest case of reinforcement learning. In the next chapter, we will generalize to **Markov Decision Processes (MDPs)**, where actions affect not just the immediate reward but also the future state of the environment. This adds a crucial new dimension to the exploration-exploitation dilemma: now the agent must decide not only which action to take but also which *states* to visit.
+
+The concepts from this chapter carry over directly:
+- Value estimates become **Q-functions** $Q(s, a)$ that depend on both state and action.
+- Epsilon-greedy becomes epsilon-greedy on Q-values.
+- Regret becomes the gap between optimal and achieved cumulative return.
+- The `collect_policy` / `policy` distinction remains.
+
+But the mathematics becomes richer, and the algorithms become more sophisticated. The bandit problem is the foundation—everything else builds on it.
+
+::: {.callout-tip}
+### Chapter 2 Takeaways
+
+1. **The exploration-exploitation dilemma** is the core challenge of reinforcement learning. Every RL algorithm must address it.
+2. **Epsilon-greedy** is the simplest and most widely used exploration strategy. It balances exploration and exploitation with a single parameter.
+3. **UCB** provides a principled, theoretically grounded approach to exploration that focuses on uncertain actions.
+4. **Regret** measures how much an agent loses by not knowing the best action from the start. Sublinear regret is the mathematical signature of learning.
+5. **TF-Agents** reflects the exploration-exploitation dilemma in its `collect_policy` (exploration) versus `policy` (exploitation) design pattern.
+6. **TensorFlow** provides the building blocks (`tf.Variable`, `tf.cond`, scatter operations, `@tf.function`) that TF-Agents uses to implement efficient, graph-compiled RL agents.
+:::
+
+---
+
+## Exercises
+
+1. **Epsilon Sweep.** Run epsilon-greedy with $\epsilon \in \{0.0, 0.01, 0.05, 0.1, 0.2, 0.5, 1.0\}$ on a 10-armed bandit. Plot the final average reward against $\epsilon$. What is the optimal $\epsilon$? Does it depend on the number of arms?
+
+2. **Optimistic Initial Values.** Initialize all Q-values to 5.0 (much higher than any true mean) and run greedy selection ($\epsilon = 0$). Compare to standard epsilon-greedy. Why does optimistic initialization encourage exploration?
+
+3. **Non-Stationary Bandits.** Modify the environment so that the true means change every 100 steps. Compare constant step-size epsilon-greedy ($\alpha = 0.1$) with sample-average epsilon-greedy ($\alpha = 1/n$). Which adapts better?
+
+4. **UCB Parameter Tuning.** Run UCB with $c \in \{0.5, 1.0, 2.0, 5.0, 10.0\}$. How does $c$ affect the regret curve? What happens when $c$ is too small or too large?
+
+5. **TF-Agents DQN on Bandits.** Set up a DQN agent in TF-Agents to solve a 4-armed bandit. Compare its learning curve to your hand-coded epsilon-greedy agent. Does the neural network help or hurt?
+
+---
+
+## Further Reading
+
+- Sutton, R. S. and Barto, A. G. (2018). *Reinforcement Learning: An Introduction*, 2nd edition. Chapter 2 covers multi-armed bandits in detail.
+- Auer, P., Cesa-Bianchi, N., and Fischer, P. (2002). "Finite-time Analysis of the Multiarmed Bandit Problem." *Machine Learning*, 47(2-3), 235-256. The UCB1 paper.
+- Lai, T. L. and Robbins, H. (1985). "Asymptotically Efficient Adaptive Allocation Rules." *Advances in Applied Mathematics*, 6(1), 4-22. The foundational regret lower bound.
+- Thompson, W. R. (1933). "On the Likelihood That One Unknown Probability Exceeds Another in View of the Evidence of Two Samples." *Biometrika*, 25(3/4), 285-294. The original Thompson Sampling paper.
+- Lattimore, T. and Szepesvari, C. (2020). *Bandit Algorithms*. Cambridge University Press. A comprehensive modern treatment of bandit theory.
