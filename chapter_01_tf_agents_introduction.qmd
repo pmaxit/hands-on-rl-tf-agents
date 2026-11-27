@@ -345,28 +345,61 @@ For sample-efficient training, you want multiple environments running simultaneo
 ```{python}
 #| label: code-parallel-env
 #| eval: true
-from tf_agents.environments import parallel_py_environment, suite_gym, tf_py_environment
+import os
+from tf_agents.environments import (
+    parallel_py_environment,
+    batched_py_environment,
+    suite_gym,
+    tf_py_environment,
+)
+from tf_agents.system import system_multiprocessing as tf_mp
 
 def create_env():
     return suite_gym.load('CartPole-v1')
 
-# Run 4 environments in parallel (API takes callables, not env instances)
-parallel_env = parallel_py_environment.ParallelPyEnvironment(
-    env_constructors=[create_env] * 4,
-    flatten=True
-)
+# Production API (multi-process):
+#   parallel_py_environment.ParallelPyEnvironment(
+#       env_constructors=[create_env] * 4, flatten=True)
+#
+# Notebooks need enable_interactive_mode() first, and even then spawn can
+# hang under Jupyter. Default to BatchedPyEnvironment (same batched API).
+# Set USE_PARALLEL_PY_ENV=1 to try the real multi-process path.
+use_parallel = os.environ.get('USE_PARALLEL_PY_ENV') == '1'
+if use_parallel:
+    try:
+        tf_mp.enable_interactive_mode()
+        parallel_env = parallel_py_environment.ParallelPyEnvironment(
+            env_constructors=[create_env] * 4,
+            flatten=True,
+        )
+        print("Using ParallelPyEnvironment")
+    except Exception as e:
+        print(f"ParallelPyEnvironment unavailable ({type(e).__name__}); "
+              f"using BatchedPyEnvironment")
+        use_parallel = False
+
+if not use_parallel:
+    print("Using BatchedPyEnvironment "
+          "(set USE_PARALLEL_PY_ENV=1 to try ParallelPyEnvironment)")
+    parallel_env = batched_py_environment.BatchedPyEnvironment(
+        envs=[create_env() for _ in range(4)],
+        multithreading=False,
+    )
 
 tf_parallel_env = tf_py_environment.TFPyEnvironment(parallel_env)
 print(f"Parallel batch size: {tf_parallel_env.batch_size}")
 tf_parallel_env.close()
-parallel_env.close()
+if hasattr(parallel_env, 'close'):
+    parallel_env.close()
 ```
 
 **Analogy**: A single environment is like one person practicing a skill. Parallel environments are like a **training camp** where dozens of people practice simultaneously, sharing what they learn.
 
 ::: {.callout-warning}
-## Common Pitfall: Parallel Environment Specs
-When using `ParallelPyEnvironment` with `flatten_time_steps=True`, the batch dimension is the number of environments. Make sure your replay buffer's `batch_size` matches this, or you'll get shape mismatches during training.
+## Common Pitfall: Multiprocessing in Notebooks
+`ParallelPyEnvironment` uses Python `multiprocessing`. In a script you wrap `main` with `tf_agents.system.multiprocessing.handle_main`. In notebooks you must call `enable_interactive_mode()` first — otherwise you get `RuntimeError: Unable to load multiprocessing context`. Even then, Jupyter spawn is fragile, so this book defaults to `BatchedPyEnvironment` for demos (same batch API, single process).
+
+When the batch size is $N$ environments, make sure your replay buffer's `batch_size` matches $N$ or you'll get shape mismatches during training.
 :::
 
 ---
