@@ -35,6 +35,9 @@ book:
       chapters:
         - chapter_11_custom_environments.qmd
         - chapter_12_distributed_training.qmd
+    - part: "Case Studies"
+      chapters:
+        - chapter_13_tic_tac_toe_model_free.qmd
 
 execute:
   enabled: true

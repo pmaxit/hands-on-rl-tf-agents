@@ -27,6 +27,7 @@ This book is a practical, code-first guide to reinforcement learning using Googl
 | **Core RL** | 5–8 | MDPs, DQN, Policy Gradient, Actor-Critic |
 | **Advanced** | 9–10 | PPO, Soft Actor-Critic |
 | **Production** | 11–12 | Custom environments, distributed training |
+| **Case Studies** | 13 | Model-free Tic-Tac-Toe (SARSA, Q-learning, DQN) |
 
 ## Prerequisites
 

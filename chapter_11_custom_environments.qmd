@@ -2103,7 +2103,7 @@ The environment is where your domain expertise lives. No library can provide `su
 
 3. **Custom wrapper**: Build a `RewardClippingWrapper` that clips rewards to `[-1, 1]`. Apply it to the inventory environment and compare training results with and without clipping.
 
-4. **Multi-agent environment**: Design a two-player game environment (e.g., Tic-Tac-Toe) where the agent plays against a fixed-strategy opponent. What does the observation space look like?
+4. **Multi-agent environment**: Design a two-player game environment (e.g., Tic-Tac-Toe) where the agent plays against a fixed-strategy opponent. What does the observation space look like? (Solved end-to-end in [Chapter 13](chapter_13_tic_tac_toe_model_free.qmd) with SARSA, Q-learning, and TF-Agents DQN.)
 
 5. **Parallel training benchmark**: Train DQN on the inventory environment with 1, 2, 4, 8, and 16 parallel environments. Measure wall-clock time to reach a target average return. Plot speedup vs. parallel count.
 

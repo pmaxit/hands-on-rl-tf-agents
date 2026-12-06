@@ -19,6 +19,7 @@ A practical, code-first Quarto book from tensors to production-ready agents.
 11. Soft Actor-Critic (SAC)
 12. Custom Environments
 13. Distributed Training & Production
+14. Model-Free RL on Tic-Tac-Toe (Case Study)
 
 ## Build locally
 
