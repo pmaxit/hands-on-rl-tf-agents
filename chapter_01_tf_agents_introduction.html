@@ -315,6 +315,23 @@ window.Quarto = {
 </li>
       </ul>
   </li>
+        <li class="sidebar-item sidebar-item-section">
+      <div class="sidebar-item-container"> 
+            <a class="sidebar-item-text sidebar-link text-start" data-bs-toggle="collapse" data-bs-target="#quarto-sidebar-section-6" role="navigation" aria-expanded="true">
+ <span class="menu-text">Case Studies</span></a>
+          <a class="sidebar-item-toggle text-start" data-bs-toggle="collapse" data-bs-target="#quarto-sidebar-section-6" role="navigation" aria-expanded="true" aria-label="Toggle section">
+            <i class="bi bi-chevron-right ms-2"></i>
+          </a> 
+      </div>
+      <ul id="quarto-sidebar-section-6" class="collapse list-unstyled sidebar-section depth1 show">  
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="./chapter_13_tic_tac_toe_model_free.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">15</span>&nbsp; <span class="chapter-title">Chapter 13: Model-Free RL on Tic-Tac-Toe</span></span></a>
+  </div>
+</li>
+      </ul>
+  </li>
     </ul>
     </div>
 </nav>
@@ -490,16 +507,16 @@ window.Quarto = {
 <span id="cb1-38"><a href="#cb1-38" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(<span class="ss">f"Observation spec: </span><span class="sc">{</span>env<span class="sc">.</span>observation_spec()<span class="sc">}</span><span class="ss">"</span>)</span>
 <span id="cb1-39"><a href="#cb1-39" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(<span class="ss">f"Action spec: </span><span class="sc">{</span>env<span class="sc">.</span>action_spec()<span class="sc">}</span><span class="ss">"</span>)</span></code><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></pre></div>
 </details>
+<div class="cell-output cell-output-stderr">
+<pre><code>Gym has been unmaintained since 2022 and does not support NumPy 2.0 amongst other critical functionality.
+Please upgrade to Gymnasium, the maintained drop-in replacement of Gym, or contact the authors of your software and request that they upgrade.
+See the migration guide at https://gymnasium.farama.org/introduction/migration_guide/ for additional information.</code></pre>
+</div>
 <div class="cell-output cell-output-stdout">
 <pre><code>TF-Agents version: 0.19.0
 TensorFlow version: 2.19.1
 Observation spec: BoundedArraySpec(shape=(4,), dtype=dtype('float32'), name='observation', minimum=[-4.8000002e+00 -3.4028235e+38 -4.1887903e-01 -3.4028235e+38], maximum=[4.8000002e+00 3.4028235e+38 4.1887903e-01 3.4028235e+38])
 Action spec: BoundedArraySpec(shape=(), dtype=dtype('int64'), name='action', minimum=0, maximum=1)</code></pre>
-</div>
-<div class="cell-output cell-output-stderr">
-<pre><code>Gym has been unmaintained since 2022 and does not support NumPy 2.0 amongst other critical functionality.
-Please upgrade to Gymnasium, the maintained drop-in replacement of Gym, or contact the authors of your software and request that they upgrade.
-See the migration guide at https://gymnasium.farama.org/introduction/migration_guide/ for additional information.</code></pre>
 </div>
 </div>
 <p>Before we train agents that balance poles, play Atari games, or control robotic arms, we need to understand the toolkit that makes it all possible. This chapter is your <strong>tour of the TF-Agents library</strong> — every major component, how it fits together, and why you should care.</p>
@@ -980,7 +997,7 @@ Table&nbsp;3.5: TF-Agents environment suites
 </details>
 <div class="cell-output cell-output-stdout">
 <pre><code>Skipping Atari example (install ale-py to enable): NameNotFound: The environment `BreakoutNoFrameskip` has been moved out of Gym to the package `ale-py`. Please install the package via `pip install ale-py`.
-  In call to configurable 'load' (&lt;function load at 0x130917100&gt;)</code></pre>
+  In call to configurable 'load' (&lt;function load at 0x12e5931a0&gt;)</code></pre>
 </div>
 </div>
 </section>
@@ -1173,7 +1190,7 @@ Common Pitfall: Multiprocessing in Notebooks
 </details>
 <div class="cell-output cell-output-stdout">
 <pre><code>Actor distribution: Categorical
-Sampled action: [1]</code></pre>
+Sampled action: [0]</code></pre>
 </div>
 </div>
 <p><strong>How it works</strong>: Instead of outputting Q-values, this network outputs the parameters of a probability distribution. For discrete actions, it outputs logits that define a Categorical distribution. For continuous actions, it outputs mean and variance for a Normal distribution. The agent then <strong>samples</strong> from this distribution to get an action.</p>
@@ -1531,12 +1548,12 @@ Collect policy: EpsilonGreedyPolicy</code></pre>
 <span id="cb36-25"><a href="#cb36-25" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(<span class="ss">f"Training loss: </span><span class="sc">{</span>train_loss<span class="sc">.</span>numpy()<span class="sc">:.4f}</span><span class="ss">"</span>)</span></code><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></pre></div>
 </details>
 <div class="cell-output cell-output-stdout">
-<pre><code>WARNING:tensorflow:From /var/folders/fw/8ddzm_wj5yzghspf03y4sfy00000gn/T/ipykernel_7841/2100478711.py:23: ReplayBuffer.get_next (from tf_agents.replay_buffers.replay_buffer) is deprecated and will be removed in a future version.
+<pre><code>WARNING:tensorflow:From /var/folders/fw/8ddzm_wj5yzghspf03y4sfy00000gn/T/ipykernel_31869/2100478711.py:23: ReplayBuffer.get_next (from tf_agents.replay_buffers.replay_buffer) is deprecated and will be removed in a future version.
 Instructions for updating:
 Use `as_dataset(..., single_deterministic_pass=False) instead.</code></pre>
 </div>
 <div class="cell-output cell-output-stderr">
-<pre><code>WARNING:tensorflow:From /var/folders/fw/8ddzm_wj5yzghspf03y4sfy00000gn/T/ipykernel_7841/2100478711.py:23: ReplayBuffer.get_next (from tf_agents.replay_buffers.replay_buffer) is deprecated and will be removed in a future version.
+<pre><code>WARNING:tensorflow:From /var/folders/fw/8ddzm_wj5yzghspf03y4sfy00000gn/T/ipykernel_31869/2100478711.py:23: ReplayBuffer.get_next (from tf_agents.replay_buffers.replay_buffer) is deprecated and will be removed in a future version.
 Instructions for updating:
 Use `as_dataset(..., single_deterministic_pass=False) instead.</code></pre>
 </div>
@@ -1559,7 +1576,7 @@ Use:
 results = tf.nest.map_structure(tf.stop_gradient, tf.foldr(fn, elems))</code></pre>
 </div>
 <div class="cell-output cell-output-stdout">
-<pre><code>Training loss: 1.1239</code></pre>
+<pre><code>Training loss: 1.0639</code></pre>
 </div>
 </div>
 <p>The <code>train()</code> method: 1. Receives a batch of <code>Trajectory</code> objects from the replay buffer. 2. Computes the algorithm-specific loss (e.g., TD error for DQN). 3. Uses <code>tf.GradientTape</code> to compute gradients. 4. Applies gradients via the optimizer. 5. Returns a <code>LossInfo</code> named tuple with the loss value.</p>
@@ -1673,7 +1690,7 @@ Table&nbsp;3.10: TFUniformReplayBuffer parameters
 <span id="cb45-11"><a href="#cb45-11" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(<span class="ss">f"Frames in buffer: </span><span class="sc">{</span>replay_buffer<span class="sc">.</span>num_frames()<span class="sc">.</span>numpy()<span class="sc">}</span><span class="ss">"</span>)</span></code><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></pre></div>
 </details>
 <div class="cell-output cell-output-stdout">
-<pre><code>Frames in buffer: 16</code></pre>
+<pre><code>Frames in buffer: 17</code></pre>
 </div>
 </div>
 </section>
@@ -1814,8 +1831,8 @@ Common Pitfall: Buffer Capacity
 <span id="cb52-9"><a href="#cb52-9" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(<span class="ss">f"Collection action: </span><span class="sc">{</span>action_step<span class="sc">.</span>action<span class="sc">.</span>numpy()<span class="sc">}</span><span class="ss">"</span>)</span></code><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></pre></div>
 </details>
 <div class="cell-output cell-output-stdout">
-<pre><code>Evaluation action: [0]
-Collection action: [0]</code></pre>
+<pre><code>Evaluation action: [1]
+Collection action: [1]</code></pre>
 </div>
 </div>
 </section>
@@ -1844,7 +1861,7 @@ Collection action: [0]</code></pre>
 <span id="cb54-17"><a href="#cb54-17" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(<span class="ss">f"Frames after random seeding: </span><span class="sc">{</span>replay_buffer<span class="sc">.</span>num_frames()<span class="sc">.</span>numpy()<span class="sc">}</span><span class="ss">"</span>)</span></code><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></pre></div>
 </details>
 <div class="cell-output cell-output-stdout">
-<pre><code>Frames after random seeding: 80</code></pre>
+<pre><code>Frames after random seeding: 85</code></pre>
 </div>
 </div>
 <p><strong>Why seed the buffer?</strong> DQN and other off-policy algorithms need a diverse set of experiences before they can learn effectively. Starting with random actions ensures the buffer contains a variety of states and outcomes.</p>
@@ -1966,7 +1983,7 @@ Pro Tip: Policy State for RNNs
 <span id="cb58-19"><a href="#cb58-19" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(<span class="ss">f"PyDriver finished; last step type: </span><span class="sc">{</span>time_step<span class="sc">.</span>step_type<span class="sc">}</span><span class="ss">"</span>)</span></code><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></pre></div>
 </details>
 <div class="cell-output cell-output-stdout">
-<pre><code>PyDriver finished; last step type: 1</code></pre>
+<pre><code>PyDriver finished; last step type: 0</code></pre>
 </div>
 </div>
 </section>
@@ -1990,7 +2007,7 @@ Pro Tip: Policy State for RNNs
 <span id="cb60-12"><a href="#cb60-12" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(<span class="ss">f"Frames after DynamicStepDriver: </span><span class="sc">{</span>replay_buffer<span class="sc">.</span>num_frames()<span class="sc">.</span>numpy()<span class="sc">}</span><span class="ss">"</span>)</span></code><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></pre></div>
 </details>
 <div class="cell-output cell-output-stdout">
-<pre><code>Frames after DynamicStepDriver: 144</code></pre>
+<pre><code>Frames after DynamicStepDriver: 155</code></pre>
 </div>
 </div>
 </section>
@@ -2013,7 +2030,7 @@ Pro Tip: Policy State for RNNs
 <span id="cb62-11"><a href="#cb62-11" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(<span class="ss">f"Frames after DynamicEpisodeDriver: </span><span class="sc">{</span>replay_buffer<span class="sc">.</span>num_frames()<span class="sc">.</span>numpy()<span class="sc">}</span><span class="ss">"</span>)</span></code><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></pre></div>
 </details>
 <div class="cell-output cell-output-stdout">
-<pre><code>Frames after DynamicEpisodeDriver: 306</code></pre>
+<pre><code>Frames after DynamicEpisodeDriver: 177</code></pre>
 </div>
 </div>
 </section>
@@ -2089,8 +2106,8 @@ Table&nbsp;3.13: TF-Agents driver types
 <span id="cb64-16"><a href="#cb64-16" aria-hidden="true" tabindex="-1"></a>    <span class="bu">print</span>(<span class="ss">f"</span><span class="sc">{</span>m<span class="sc">.</span>name<span class="sc">}</span><span class="ss">: </span><span class="sc">{</span>m<span class="sc">.</span>result()<span class="sc">.</span>numpy()<span class="sc">}</span><span class="ss">"</span>)</span></code><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></pre></div>
 </details>
 <div class="cell-output cell-output-stdout">
-<pre><code>AverageReturn: 58.0
-AverageEpisodeLength: 58.0</code></pre>
+<pre><code>AverageReturn: 9.142857551574707
+AverageEpisodeLength: 9.142857551574707</code></pre>
 </div>
 </div>
 <p>An observer is any callable that accepts a <code>Trajectory</code>:</p>
@@ -2225,10 +2242,10 @@ Table&nbsp;3.14: Common TF-Agents metrics
 <span id="cb70-7"><a href="#cb70-7" aria-hidden="true" tabindex="-1"></a>driver.run()</span></code><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></pre></div>
 </details>
 <div class="cell-output cell-output-stdout">
-<pre><code>WARNING:tensorflow:5 out of the last 133 calls to &lt;function TFStepMetric._update_state at 0x136f749a0&gt; triggered tf.function retracing. Tracing is expensive and the excessive number of tracings could be due to (1) creating @tf.function repeatedly in a loop, (2) passing tensors with different shapes, (3) passing Python objects instead of tensors. For (1), please define your @tf.function outside of the loop. For (2), @tf.function has reduce_retracing=True option that can avoid unnecessary retracing. For (3), please refer to https://www.tensorflow.org/guide/function#controlling_retracing and https://www.tensorflow.org/api_docs/python/tf/function for  more details.</code></pre>
+<pre><code>WARNING:tensorflow:5 out of the last 143 calls to &lt;function TFStepMetric._update_state at 0x1334e4f40&gt; triggered tf.function retracing. Tracing is expensive and the excessive number of tracings could be due to (1) creating @tf.function repeatedly in a loop, (2) passing tensors with different shapes, (3) passing Python objects instead of tensors. For (1), please define your @tf.function outside of the loop. For (2), @tf.function has reduce_retracing=True option that can avoid unnecessary retracing. For (3), please refer to https://www.tensorflow.org/guide/function#controlling_retracing and https://www.tensorflow.org/api_docs/python/tf/function for  more details.</code></pre>
 </div>
 <div class="cell-output cell-output-stderr">
-<pre><code>WARNING:tensorflow:5 out of the last 133 calls to &lt;function TFStepMetric._update_state at 0x136f749a0&gt; triggered tf.function retracing. Tracing is expensive and the excessive number of tracings could be due to (1) creating @tf.function repeatedly in a loop, (2) passing tensors with different shapes, (3) passing Python objects instead of tensors. For (1), please define your @tf.function outside of the loop. For (2), @tf.function has reduce_retracing=True option that can avoid unnecessary retracing. For (3), please refer to https://www.tensorflow.org/guide/function#controlling_retracing and https://www.tensorflow.org/api_docs/python/tf/function for  more details.</code></pre>
+<pre><code>WARNING:tensorflow:5 out of the last 143 calls to &lt;function TFStepMetric._update_state at 0x1334e4f40&gt; triggered tf.function retracing. Tracing is expensive and the excessive number of tracings could be due to (1) creating @tf.function repeatedly in a loop, (2) passing tensors with different shapes, (3) passing Python objects instead of tensors. For (1), please define your @tf.function outside of the loop. For (2), @tf.function has reduce_retracing=True option that can avoid unnecessary retracing. For (3), please refer to https://www.tensorflow.org/guide/function#controlling_retracing and https://www.tensorflow.org/api_docs/python/tf/function for  more details.</code></pre>
 </div>
 <div id="code-metrics-as-observers" class="cell-output cell-output-display" data-execution_count="34">
 <pre><code>(TimeStep(
@@ -2236,7 +2253,7 @@ Table&nbsp;3.14: Common TF-Agents metrics
   'reward': &lt;tf.Tensor: shape=(1,), dtype=float32, numpy=array([1.], dtype=float32)&gt;,
   'discount': &lt;tf.Tensor: shape=(1,), dtype=float32, numpy=array([1.], dtype=float32)&gt;,
   'observation': &lt;tf.Tensor: shape=(1, 4), dtype=float32, numpy=
- array([[-0.07626024, -0.16757827,  0.09314367,  0.54019225]],
+ array([[-0.0309495 ,  0.5728657 , -0.01853394, -0.9195876 ]],
        dtype=float32)&gt;}),
  ())</code></pre>
 </div>
@@ -2249,9 +2266,9 @@ Table&nbsp;3.14: Common TF-Agents metrics
 <span id="cb74-2"><a href="#cb74-2" aria-hidden="true" tabindex="-1"></a>    <span class="bu">print</span>(<span class="ss">f"</span><span class="sc">{</span>m<span class="sc">.</span>name<span class="sc">}</span><span class="ss">: </span><span class="sc">{</span>m<span class="sc">.</span>result()<span class="sc">.</span>numpy()<span class="sc">}</span><span class="ss">"</span>)</span></code><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></pre></div>
 </details>
 <div class="cell-output cell-output-stdout">
-<pre><code>AverageReturn: 41.0
-AverageEpisodeLength: 41.0
-NumberOfEpisodes: 1
+<pre><code>AverageReturn: 8.714285850524902
+AverageEpisodeLength: 8.714285850524902
+NumberOfEpisodes: 7
 EnvironmentSteps: 64</code></pre>
 </div>
 </div>
@@ -2283,20 +2300,20 @@ EnvironmentSteps: 64</code></pre>
 <span id="cb76-19"><a href="#cb76-19" aria-hidden="true" tabindex="-1"></a>    <span class="bu">print</span>(<span class="ss">f"</span><span class="sc">{</span>name<span class="sc">}</span><span class="ss">: </span><span class="sc">{</span><span class="bu">float</span>(value)<span class="sc">:.2f}</span><span class="ss">"</span>)</span></code><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></pre></div>
 </details>
 <div class="cell-output cell-output-stdout">
-<pre><code>WARNING:tensorflow:5 out of the last 5 calls to &lt;function TFDeque.mean at 0x136d7b1a0&gt; triggered tf.function retracing. Tracing is expensive and the excessive number of tracings could be due to (1) creating @tf.function repeatedly in a loop, (2) passing tensors with different shapes, (3) passing Python objects instead of tensors. For (1), please define your @tf.function outside of the loop. For (2), @tf.function has reduce_retracing=True option that can avoid unnecessary retracing. For (3), please refer to https://www.tensorflow.org/guide/function#controlling_retracing and https://www.tensorflow.org/api_docs/python/tf/function for  more details.</code></pre>
+<pre><code>WARNING:tensorflow:5 out of the last 5 calls to &lt;function TFDeque.mean at 0x1333caa20&gt; triggered tf.function retracing. Tracing is expensive and the excessive number of tracings could be due to (1) creating @tf.function repeatedly in a loop, (2) passing tensors with different shapes, (3) passing Python objects instead of tensors. For (1), please define your @tf.function outside of the loop. For (2), @tf.function has reduce_retracing=True option that can avoid unnecessary retracing. For (3), please refer to https://www.tensorflow.org/guide/function#controlling_retracing and https://www.tensorflow.org/api_docs/python/tf/function for  more details.</code></pre>
 </div>
 <div class="cell-output cell-output-stderr">
-<pre><code>WARNING:tensorflow:5 out of the last 5 calls to &lt;function TFDeque.mean at 0x136d7b1a0&gt; triggered tf.function retracing. Tracing is expensive and the excessive number of tracings could be due to (1) creating @tf.function repeatedly in a loop, (2) passing tensors with different shapes, (3) passing Python objects instead of tensors. For (1), please define your @tf.function outside of the loop. For (2), @tf.function has reduce_retracing=True option that can avoid unnecessary retracing. For (3), please refer to https://www.tensorflow.org/guide/function#controlling_retracing and https://www.tensorflow.org/api_docs/python/tf/function for  more details.</code></pre>
+<pre><code>WARNING:tensorflow:5 out of the last 5 calls to &lt;function TFDeque.mean at 0x1333caa20&gt; triggered tf.function retracing. Tracing is expensive and the excessive number of tracings could be due to (1) creating @tf.function repeatedly in a loop, (2) passing tensors with different shapes, (3) passing Python objects instead of tensors. For (1), please define your @tf.function outside of the loop. For (2), @tf.function has reduce_retracing=True option that can avoid unnecessary retracing. For (3), please refer to https://www.tensorflow.org/guide/function#controlling_retracing and https://www.tensorflow.org/api_docs/python/tf/function for  more details.</code></pre>
 </div>
 <div class="cell-output cell-output-stdout">
-<pre><code>WARNING:tensorflow:6 out of the last 6 calls to &lt;function TFDeque.mean at 0x136ff0a40&gt; triggered tf.function retracing. Tracing is expensive and the excessive number of tracings could be due to (1) creating @tf.function repeatedly in a loop, (2) passing tensors with different shapes, (3) passing Python objects instead of tensors. For (1), please define your @tf.function outside of the loop. For (2), @tf.function has reduce_retracing=True option that can avoid unnecessary retracing. For (3), please refer to https://www.tensorflow.org/guide/function#controlling_retracing and https://www.tensorflow.org/api_docs/python/tf/function for  more details.</code></pre>
+<pre><code>WARNING:tensorflow:6 out of the last 6 calls to &lt;function TFDeque.mean at 0x1338aca40&gt; triggered tf.function retracing. Tracing is expensive and the excessive number of tracings could be due to (1) creating @tf.function repeatedly in a loop, (2) passing tensors with different shapes, (3) passing Python objects instead of tensors. For (1), please define your @tf.function outside of the loop. For (2), @tf.function has reduce_retracing=True option that can avoid unnecessary retracing. For (3), please refer to https://www.tensorflow.org/guide/function#controlling_retracing and https://www.tensorflow.org/api_docs/python/tf/function for  more details.</code></pre>
 </div>
 <div class="cell-output cell-output-stderr">
-<pre><code>WARNING:tensorflow:6 out of the last 6 calls to &lt;function TFDeque.mean at 0x136ff0a40&gt; triggered tf.function retracing. Tracing is expensive and the excessive number of tracings could be due to (1) creating @tf.function repeatedly in a loop, (2) passing tensors with different shapes, (3) passing Python objects instead of tensors. For (1), please define your @tf.function outside of the loop. For (2), @tf.function has reduce_retracing=True option that can avoid unnecessary retracing. For (3), please refer to https://www.tensorflow.org/guide/function#controlling_retracing and https://www.tensorflow.org/api_docs/python/tf/function for  more details.</code></pre>
+<pre><code>WARNING:tensorflow:6 out of the last 6 calls to &lt;function TFDeque.mean at 0x1338aca40&gt; triggered tf.function retracing. Tracing is expensive and the excessive number of tracings could be due to (1) creating @tf.function repeatedly in a loop, (2) passing tensors with different shapes, (3) passing Python objects instead of tensors. For (1), please define your @tf.function outside of the loop. For (2), @tf.function has reduce_retracing=True option that can avoid unnecessary retracing. For (3), please refer to https://www.tensorflow.org/guide/function#controlling_retracing and https://www.tensorflow.org/api_docs/python/tf/function for  more details.</code></pre>
 </div>
 <div class="cell-output cell-output-stdout">
-<pre><code>AverageReturn: 45.20
-AverageEpisodeLength: 45.20</code></pre>
+<pre><code>AverageReturn: 8.80
+AverageEpisodeLength: 8.80</code></pre>
 </div>
 </div>
 </section>
@@ -2323,9 +2340,9 @@ AverageEpisodeLength: 45.20</code></pre>
 <span id="cb82-15"><a href="#cb82-15" aria-hidden="true" tabindex="-1"></a>        <span class="bu">print</span>(<span class="ss">f"Iteration </span><span class="sc">{</span>iteration<span class="sc">}</span><span class="ss">: Average Return = </span><span class="sc">{</span>avg_return<span class="sc">:.2f}</span><span class="ss">"</span>)</span></code><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></pre></div>
 </details>
 <div class="cell-output cell-output-stdout">
-<pre><code>Iteration 0: Average Return = 68.40
-Iteration 1: Average Return = 137.00
-Iteration 2: Average Return = 135.00</code></pre>
+<pre><code>Iteration 0: Average Return = 8.60
+Iteration 1: Average Return = 8.60
+Iteration 2: Average Return = 9.00</code></pre>
 </div>
 </div>
 <p><strong>Analogy</strong>: Metrics are like the <strong>gauges on a car’s dashboard</strong>. The speedometer tells you how fast you’re going (average return), the odometer tells you how far you’ve traveled (environment steps), and the fuel gauge tells you how much experience you’ve accumulated (number of episodes). Without them, you’re driving blind.</p>
@@ -2490,40 +2507,40 @@ Common Pitfall: Metric Reset
 <div class="cell-output cell-output-stdout">
 <pre><code>Observation spec: BoundedArraySpec(shape=(4,), dtype=dtype('float32'), name='observation', minimum=[-4.8000002e+00 -3.4028235e+38 -4.1887903e-01 -3.4028235e+38], maximum=[4.8000002e+00 3.4028235e+38 4.1887903e-01 3.4028235e+38])
 Action spec: BoundedArraySpec(shape=(), dtype=dtype('int64'), name='action', minimum=0, maximum=1)
-Replay buffer size after seeding: 208
+Replay buffer size after seeding: 206
 Starting training...
-WARNING:tensorflow:5 out of the last 261 calls to &lt;function TFStepMetric._update_state at 0x137460680&gt; triggered tf.function retracing. Tracing is expensive and the excessive number of tracings could be due to (1) creating @tf.function repeatedly in a loop, (2) passing tensors with different shapes, (3) passing Python objects instead of tensors. For (1), please define your @tf.function outside of the loop. For (2), @tf.function has reduce_retracing=True option that can avoid unnecessary retracing. For (3), please refer to https://www.tensorflow.org/guide/function#controlling_retracing and https://www.tensorflow.org/api_docs/python/tf/function for  more details.</code></pre>
+WARNING:tensorflow:5 out of the last 289 calls to &lt;function TFStepMetric._update_state at 0x133acd9e0&gt; triggered tf.function retracing. Tracing is expensive and the excessive number of tracings could be due to (1) creating @tf.function repeatedly in a loop, (2) passing tensors with different shapes, (3) passing Python objects instead of tensors. For (1), please define your @tf.function outside of the loop. For (2), @tf.function has reduce_retracing=True option that can avoid unnecessary retracing. For (3), please refer to https://www.tensorflow.org/guide/function#controlling_retracing and https://www.tensorflow.org/api_docs/python/tf/function for  more details.</code></pre>
 </div>
 <div class="cell-output cell-output-stderr">
-<pre><code>WARNING:tensorflow:5 out of the last 261 calls to &lt;function TFStepMetric._update_state at 0x137460680&gt; triggered tf.function retracing. Tracing is expensive and the excessive number of tracings could be due to (1) creating @tf.function repeatedly in a loop, (2) passing tensors with different shapes, (3) passing Python objects instead of tensors. For (1), please define your @tf.function outside of the loop. For (2), @tf.function has reduce_retracing=True option that can avoid unnecessary retracing. For (3), please refer to https://www.tensorflow.org/guide/function#controlling_retracing and https://www.tensorflow.org/api_docs/python/tf/function for  more details.</code></pre>
+<pre><code>WARNING:tensorflow:5 out of the last 289 calls to &lt;function TFStepMetric._update_state at 0x133acd9e0&gt; triggered tf.function retracing. Tracing is expensive and the excessive number of tracings could be due to (1) creating @tf.function repeatedly in a loop, (2) passing tensors with different shapes, (3) passing Python objects instead of tensors. For (1), please define your @tf.function outside of the loop. For (2), @tf.function has reduce_retracing=True option that can avoid unnecessary retracing. For (3), please refer to https://www.tensorflow.org/guide/function#controlling_retracing and https://www.tensorflow.org/api_docs/python/tf/function for  more details.</code></pre>
 </div>
 <div class="cell-output cell-output-stdout">
-<pre><code>WARNING:tensorflow:5 out of the last 5 calls to &lt;function AverageReturnMetric.reset at 0x13734bf60&gt; triggered tf.function retracing. Tracing is expensive and the excessive number of tracings could be due to (1) creating @tf.function repeatedly in a loop, (2) passing tensors with different shapes, (3) passing Python objects instead of tensors. For (1), please define your @tf.function outside of the loop. For (2), @tf.function has reduce_retracing=True option that can avoid unnecessary retracing. For (3), please refer to https://www.tensorflow.org/guide/function#controlling_retracing and https://www.tensorflow.org/api_docs/python/tf/function for  more details.</code></pre>
+<pre><code>WARNING:tensorflow:5 out of the last 5 calls to &lt;function AverageReturnMetric.reset at 0x133a24400&gt; triggered tf.function retracing. Tracing is expensive and the excessive number of tracings could be due to (1) creating @tf.function repeatedly in a loop, (2) passing tensors with different shapes, (3) passing Python objects instead of tensors. For (1), please define your @tf.function outside of the loop. For (2), @tf.function has reduce_retracing=True option that can avoid unnecessary retracing. For (3), please refer to https://www.tensorflow.org/guide/function#controlling_retracing and https://www.tensorflow.org/api_docs/python/tf/function for  more details.</code></pre>
 </div>
 <div class="cell-output cell-output-stderr">
-<pre><code>WARNING:tensorflow:5 out of the last 5 calls to &lt;function AverageReturnMetric.reset at 0x13734bf60&gt; triggered tf.function retracing. Tracing is expensive and the excessive number of tracings could be due to (1) creating @tf.function repeatedly in a loop, (2) passing tensors with different shapes, (3) passing Python objects instead of tensors. For (1), please define your @tf.function outside of the loop. For (2), @tf.function has reduce_retracing=True option that can avoid unnecessary retracing. For (3), please refer to https://www.tensorflow.org/guide/function#controlling_retracing and https://www.tensorflow.org/api_docs/python/tf/function for  more details.</code></pre>
+<pre><code>WARNING:tensorflow:5 out of the last 5 calls to &lt;function AverageReturnMetric.reset at 0x133a24400&gt; triggered tf.function retracing. Tracing is expensive and the excessive number of tracings could be due to (1) creating @tf.function repeatedly in a loop, (2) passing tensors with different shapes, (3) passing Python objects instead of tensors. For (1), please define your @tf.function outside of the loop. For (2), @tf.function has reduce_retracing=True option that can avoid unnecessary retracing. For (3), please refer to https://www.tensorflow.org/guide/function#controlling_retracing and https://www.tensorflow.org/api_docs/python/tf/function for  more details.</code></pre>
 </div>
 <div class="cell-output cell-output-stdout">
-<pre><code>WARNING:tensorflow:5 out of the last 5 calls to &lt;bound method DynamicEpisodeDriver.run of &lt;tf_agents.drivers.dynamic_episode_driver.DynamicEpisodeDriver object at 0x136ea16a0&gt;&gt; triggered tf.function retracing. Tracing is expensive and the excessive number of tracings could be due to (1) creating @tf.function repeatedly in a loop, (2) passing tensors with different shapes, (3) passing Python objects instead of tensors. For (1), please define your @tf.function outside of the loop. For (2), @tf.function has reduce_retracing=True option that can avoid unnecessary retracing. For (3), please refer to https://www.tensorflow.org/guide/function#controlling_retracing and https://www.tensorflow.org/api_docs/python/tf/function for  more details.</code></pre>
+<pre><code>WARNING:tensorflow:5 out of the last 5 calls to &lt;bound method DynamicEpisodeDriver.run of &lt;tf_agents.drivers.dynamic_episode_driver.DynamicEpisodeDriver object at 0x13382b050&gt;&gt; triggered tf.function retracing. Tracing is expensive and the excessive number of tracings could be due to (1) creating @tf.function repeatedly in a loop, (2) passing tensors with different shapes, (3) passing Python objects instead of tensors. For (1), please define your @tf.function outside of the loop. For (2), @tf.function has reduce_retracing=True option that can avoid unnecessary retracing. For (3), please refer to https://www.tensorflow.org/guide/function#controlling_retracing and https://www.tensorflow.org/api_docs/python/tf/function for  more details.</code></pre>
 </div>
 <div class="cell-output cell-output-stderr">
-<pre><code>WARNING:tensorflow:5 out of the last 5 calls to &lt;bound method DynamicEpisodeDriver.run of &lt;tf_agents.drivers.dynamic_episode_driver.DynamicEpisodeDriver object at 0x136ea16a0&gt;&gt; triggered tf.function retracing. Tracing is expensive and the excessive number of tracings could be due to (1) creating @tf.function repeatedly in a loop, (2) passing tensors with different shapes, (3) passing Python objects instead of tensors. For (1), please define your @tf.function outside of the loop. For (2), @tf.function has reduce_retracing=True option that can avoid unnecessary retracing. For (3), please refer to https://www.tensorflow.org/guide/function#controlling_retracing and https://www.tensorflow.org/api_docs/python/tf/function for  more details.</code></pre>
+<pre><code>WARNING:tensorflow:5 out of the last 5 calls to &lt;bound method DynamicEpisodeDriver.run of &lt;tf_agents.drivers.dynamic_episode_driver.DynamicEpisodeDriver object at 0x13382b050&gt;&gt; triggered tf.function retracing. Tracing is expensive and the excessive number of tracings could be due to (1) creating @tf.function repeatedly in a loop, (2) passing tensors with different shapes, (3) passing Python objects instead of tensors. For (1), please define your @tf.function outside of the loop. For (2), @tf.function has reduce_retracing=True option that can avoid unnecessary retracing. For (3), please refer to https://www.tensorflow.org/guide/function#controlling_retracing and https://www.tensorflow.org/api_docs/python/tf/function for  more details.</code></pre>
 </div>
 <div class="cell-output cell-output-stdout">
-<pre><code>Iteration    0 | Loss: 1.0463 | Avg Return: 10.0 | Steps: 16
-WARNING:tensorflow:6 out of the last 6 calls to &lt;function AverageReturnMetric.reset at 0x137462340&gt; triggered tf.function retracing. Tracing is expensive and the excessive number of tracings could be due to (1) creating @tf.function repeatedly in a loop, (2) passing tensors with different shapes, (3) passing Python objects instead of tensors. For (1), please define your @tf.function outside of the loop. For (2), @tf.function has reduce_retracing=True option that can avoid unnecessary retracing. For (3), please refer to https://www.tensorflow.org/guide/function#controlling_retracing and https://www.tensorflow.org/api_docs/python/tf/function for  more details.</code></pre>
+<pre><code>Iteration    0 | Loss: 1.0837 | Avg Return: 40.0 | Steps: 16
+WARNING:tensorflow:6 out of the last 6 calls to &lt;function AverageReturnMetric.reset at 0x133ace5c0&gt; triggered tf.function retracing. Tracing is expensive and the excessive number of tracings could be due to (1) creating @tf.function repeatedly in a loop, (2) passing tensors with different shapes, (3) passing Python objects instead of tensors. For (1), please define your @tf.function outside of the loop. For (2), @tf.function has reduce_retracing=True option that can avoid unnecessary retracing. For (3), please refer to https://www.tensorflow.org/guide/function#controlling_retracing and https://www.tensorflow.org/api_docs/python/tf/function for  more details.</code></pre>
 </div>
 <div class="cell-output cell-output-stderr">
-<pre><code>WARNING:tensorflow:6 out of the last 6 calls to &lt;function AverageReturnMetric.reset at 0x137462340&gt; triggered tf.function retracing. Tracing is expensive and the excessive number of tracings could be due to (1) creating @tf.function repeatedly in a loop, (2) passing tensors with different shapes, (3) passing Python objects instead of tensors. For (1), please define your @tf.function outside of the loop. For (2), @tf.function has reduce_retracing=True option that can avoid unnecessary retracing. For (3), please refer to https://www.tensorflow.org/guide/function#controlling_retracing and https://www.tensorflow.org/api_docs/python/tf/function for  more details.</code></pre>
+<pre><code>WARNING:tensorflow:6 out of the last 6 calls to &lt;function AverageReturnMetric.reset at 0x133ace5c0&gt; triggered tf.function retracing. Tracing is expensive and the excessive number of tracings could be due to (1) creating @tf.function repeatedly in a loop, (2) passing tensors with different shapes, (3) passing Python objects instead of tensors. For (1), please define your @tf.function outside of the loop. For (2), @tf.function has reduce_retracing=True option that can avoid unnecessary retracing. For (3), please refer to https://www.tensorflow.org/guide/function#controlling_retracing and https://www.tensorflow.org/api_docs/python/tf/function for  more details.</code></pre>
 </div>
 <div class="cell-output cell-output-stdout">
-<pre><code>WARNING:tensorflow:6 out of the last 6 calls to &lt;bound method DynamicEpisodeDriver.run of &lt;tf_agents.drivers.dynamic_episode_driver.DynamicEpisodeDriver object at 0x13735e270&gt;&gt; triggered tf.function retracing. Tracing is expensive and the excessive number of tracings could be due to (1) creating @tf.function repeatedly in a loop, (2) passing tensors with different shapes, (3) passing Python objects instead of tensors. For (1), please define your @tf.function outside of the loop. For (2), @tf.function has reduce_retracing=True option that can avoid unnecessary retracing. For (3), please refer to https://www.tensorflow.org/guide/function#controlling_retracing and https://www.tensorflow.org/api_docs/python/tf/function for  more details.</code></pre>
+<pre><code>WARNING:tensorflow:6 out of the last 6 calls to &lt;bound method DynamicEpisodeDriver.run of &lt;tf_agents.drivers.dynamic_episode_driver.DynamicEpisodeDriver object at 0x132b74680&gt;&gt; triggered tf.function retracing. Tracing is expensive and the excessive number of tracings could be due to (1) creating @tf.function repeatedly in a loop, (2) passing tensors with different shapes, (3) passing Python objects instead of tensors. For (1), please define your @tf.function outside of the loop. For (2), @tf.function has reduce_retracing=True option that can avoid unnecessary retracing. For (3), please refer to https://www.tensorflow.org/guide/function#controlling_retracing and https://www.tensorflow.org/api_docs/python/tf/function for  more details.</code></pre>
 </div>
 <div class="cell-output cell-output-stderr">
-<pre><code>WARNING:tensorflow:6 out of the last 6 calls to &lt;bound method DynamicEpisodeDriver.run of &lt;tf_agents.drivers.dynamic_episode_driver.DynamicEpisodeDriver object at 0x13735e270&gt;&gt; triggered tf.function retracing. Tracing is expensive and the excessive number of tracings could be due to (1) creating @tf.function repeatedly in a loop, (2) passing tensors with different shapes, (3) passing Python objects instead of tensors. For (1), please define your @tf.function outside of the loop. For (2), @tf.function has reduce_retracing=True option that can avoid unnecessary retracing. For (3), please refer to https://www.tensorflow.org/guide/function#controlling_retracing and https://www.tensorflow.org/api_docs/python/tf/function for  more details.</code></pre>
+<pre><code>WARNING:tensorflow:6 out of the last 6 calls to &lt;bound method DynamicEpisodeDriver.run of &lt;tf_agents.drivers.dynamic_episode_driver.DynamicEpisodeDriver object at 0x132b74680&gt;&gt; triggered tf.function retracing. Tracing is expensive and the excessive number of tracings could be due to (1) creating @tf.function repeatedly in a loop, (2) passing tensors with different shapes, (3) passing Python objects instead of tensors. For (1), please define your @tf.function outside of the loop. For (2), @tf.function has reduce_retracing=True option that can avoid unnecessary retracing. For (3), please refer to https://www.tensorflow.org/guide/function#controlling_retracing and https://www.tensorflow.org/api_docs/python/tf/function for  more details.</code></pre>
 </div>
 <div class="cell-output cell-output-stdout">
-<pre><code>Iteration   10 | Loss: 0.5027 | Avg Return: 9.0 | Steps: 176
+<pre><code>Iteration   10 | Loss: 0.7557 | Avg Return: 66.0 | Steps: 176
 Training complete!</code></pre>
 </div>
 </div>

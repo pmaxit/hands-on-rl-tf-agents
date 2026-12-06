@@ -165,7 +165,7 @@ window.Quarto = {
     <div class="sidebar-title mb-0 py-0">
       <a href="./">Hands-On Reinforcement Learning with TF-Agents</a> 
         <div class="sidebar-tools-main">
-    <a href="https://github.com/example/tf-agents-book" title="Source Code" class="quarto-navigation-tool px-1" aria-label="Source Code"><i class="bi bi-github"></i></a>
+    <a href="https://github.com/pmaxit/hands-on-rl-tf-agents" title="Source Code" class="quarto-navigation-tool px-1" aria-label="Source Code"><i class="bi bi-github"></i></a>
 </div>
     </div>
       </div>
@@ -315,6 +315,23 @@ window.Quarto = {
 </li>
       </ul>
   </li>
+        <li class="sidebar-item sidebar-item-section">
+      <div class="sidebar-item-container"> 
+            <a class="sidebar-item-text sidebar-link text-start" data-bs-toggle="collapse" data-bs-target="#quarto-sidebar-section-6" role="navigation" aria-expanded="true">
+ <span class="menu-text">Case Studies</span></a>
+          <a class="sidebar-item-toggle text-start" data-bs-toggle="collapse" data-bs-target="#quarto-sidebar-section-6" role="navigation" aria-expanded="true" aria-label="Toggle section">
+            <i class="bi bi-chevron-right ms-2"></i>
+          </a> 
+      </div>
+      <ul id="quarto-sidebar-section-6" class="collapse list-unstyled sidebar-section depth1 show">  
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="./chapter_13_tic_tac_toe_model_free.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">15</span>&nbsp; <span class="chapter-title">Chapter 13: Model-Free RL on Tic-Tac-Toe</span></span></a>
+  </div>
+</li>
+      </ul>
+  </li>
     </ul>
     </div>
 </nav>
@@ -342,7 +359,7 @@ window.Quarto = {
   </ul></li>
   </ul></li>
   </ul>
-</nav>
+<div class="toc-actions"><ul><li><a href="https://github.com/pmaxit/hands-on-rl-tf-agents/blob/main/chapter_10_sac.qmd" class="toc-action"><i class="bi bi-github"></i>View source</a></li><li><a href="https://github.com/pmaxit/hands-on-rl-tf-agents/issues/new" class="toc-action"><i class="bi empty"></i>Report an issue</a></li></ul></div></nav>
     </div>
 <!-- main -->
 <main class="content" id="quarto-document-content">
@@ -896,7 +913,7 @@ Why Soft Updates? The Moving Average Analogy
 <span id="cb4-17"><a href="#cb4-17" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(<span class="ss">f"Actor network: </span><span class="sc">{</span>actor_net<span class="sc">}</span><span class="ss">"</span>)</span></code><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></pre></div>
 </details>
 <div class="cell-output cell-output-stdout">
-<pre><code>Actor network: &lt;tf_agents.networks.actor_distribution_network.ActorDistributionNetwork object at 0x132cc26c0&gt;</code></pre>
+<pre><code>Actor network: &lt;tf_agents.networks.actor_distribution_network.ActorDistributionNetwork object at 0x1301b6060&gt;</code></pre>
 </div>
 </div>
 <div class="callout callout-style-default callout-note callout-titled">
@@ -1035,10 +1052,10 @@ Key Insight: The Tanh Normal Distribution
 <div class="cell-output cell-output-stdout">
 <pre><code>Observation shape: (1, 3)
 Distribution type: MultivariateNormalDiag
-Mean: [[0.03818425]]
+Mean: [[-0.00512605]]
 Std: [[0.35000002]]
-Sampled action: [[0.64849126]]
-Log probability: [-1.389421]</code></pre>
+Sampled action: [[-0.15726791]]
+Log probability: [0.03640544]</code></pre>
 </div>
 </div>
 </section>
@@ -1068,7 +1085,7 @@ Log probability: [-1.389421]</code></pre>
 <span id="cb8-18"><a href="#cb8-18" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(<span class="ss">f"Critic network: </span><span class="sc">{</span>critic_net<span class="sc">}</span><span class="ss">"</span>)</span></code><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></pre></div>
 </details>
 <div class="cell-output cell-output-stdout">
-<pre><code>Critic network: &lt;tf_agents.agents.ddpg.critic_network.CriticNetwork object at 0x10833b590&gt;</code></pre>
+<pre><code>Critic network: &lt;tf_agents.agents.ddpg.critic_network.CriticNetwork object at 0x130217980&gt;</code></pre>
 </div>
 </div>
 <div class="callout callout-style-default callout-note callout-titled">
@@ -1182,7 +1199,7 @@ Key Insight: Why Separate Observation and Action Encoding?
 <span id="cb10-36"><a href="#cb10-36" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(<span class="ss">f"Q-value: </span><span class="sc">{</span>q_value<span class="sc">.</span>numpy()<span class="sc">}</span><span class="ss">"</span>)</span></code><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></pre></div>
 </details>
 <div class="cell-output cell-output-stdout">
-<pre><code>Q-value: [0.00205448]</code></pre>
+<pre><code>Q-value: [0.00080964]</code></pre>
 </div>
 </div>
 </section>
@@ -1981,7 +1998,7 @@ Why Seed the Buffer?
 <span id="cb30-82"><a href="#cb30-82" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(<span class="ss">f"Final train loss: </span><span class="sc">{</span><span class="bu">float</span>(train_loss.numpy())<span class="sc">:.4f}</span><span class="ss">"</span>)</span></code><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></pre></div>
 </details>
 <div class="cell-output cell-output-stdout">
-<pre><code>Final train loss: 22.3114</code></pre>
+<pre><code>Final train loss: 56.7696</code></pre>
 </div>
 </div>
 <p>This pattern is the heartbeat of SAC training. Each iteration adds one new transition to the buffer, draws a random batch of 256 transitions, and performs one gradient update on the actor, both critics, and the temperature parameter. The buffer gradually fills with diverse experience, and the agent steadily improves.</p>
@@ -2193,10 +2210,10 @@ Key Insight: The LossInfo Return Value
 <span id="cb35-56"><a href="#cb35-56" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(<span class="ss">f"Alpha loss: </span><span class="sc">{</span><span class="bu">float</span>(train_loss.extra.alpha_loss.numpy())<span class="sc">:.4f}</span><span class="ss">"</span>)</span></code><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></pre></div>
 </details>
 <div class="cell-output cell-output-stdout">
-<pre><code>Total loss: 34.8979
-Critic loss: 35.1228
-Actor loss: -0.2225
-Alpha loss: -0.0024</code></pre>
+<pre><code>Total loss: 46.3264
+Critic loss: 46.5180
+Actor loss: -0.1890
+Alpha loss: -0.0026</code></pre>
 </div>
 </div>
 <p>This is useful for monitoring training — if the critic loss is much larger than the actor loss, the critics may need a higher learning rate. If the alpha loss is consistently positive, the policy’s entropy is below the target and the temperature is increasing.</p>
@@ -2291,7 +2308,7 @@ Alpha loss: -0.0024</code></pre>
 <div class="cell-output cell-output-stdout">
 <pre><code>AverageReturn: 0.00
 AverageEpisodeLength: 0.00
-Step 0 | Loss: 37.8291</code></pre>
+Step 0 | Loss: 53.9401</code></pre>
 </div>
 </div>
 </section>
@@ -2406,8 +2423,8 @@ Step 0 | Loss: 37.8291</code></pre>
 <span id="cb39-103"><a href="#cb39-103" aria-hidden="true" tabindex="-1"></a>        <span class="bu">print</span>(<span class="ss">f"Step </span><span class="sc">{</span>iteration<span class="sc">}</span><span class="ss"> | Avg Return: </span><span class="sc">{</span>avg_return<span class="sc">:.1f}</span><span class="ss">"</span>)</span></code><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></pre></div>
 </details>
 <div class="cell-output cell-output-stdout">
-<pre><code>Step 0 | Loss: 27.4408 | Critic: 26.3692 | Actor: 1.0765
-Step 0 | Avg Return: -1413.8</code></pre>
+<pre><code>Step 0 | Loss: 39.1872 | Critic: 38.2014 | Actor: 0.9908
+Step 0 | Avg Return: -1725.1</code></pre>
 </div>
 </div>
 <hr>
@@ -2674,12 +2691,12 @@ SAC Agent initialized
 Seeding replay buffer with random experience...
 Buffer has 32 transitions
 Starting SAC training on Pendulum-v1...
-Initial evaluation: -1135.5
+Initial evaluation: -1254.3
     Step |   Avg Return |   Total Loss |     Critic |      Actor |    Alpha
 ---------------------------------------------------------------------------
-       0 |      -1073.4 |      74.4310 |    74.8535 |    -0.4225 |   0.9997
+       0 |      -1061.1 |      72.8140 |    73.1784 |    -0.3645 |   0.9997
 
-Final evaluation: -1089.1
+Final evaluation: -1354.0
 Training complete!</code></pre>
 </div>
 </div>
@@ -2752,7 +2769,7 @@ Training complete!</code></pre>
 <span id="cb44-62"><a href="#cb44-62" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(<span class="st">"Saved SAC results to chapter_10_sac_results.png"</span>)</span></code><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></pre></div>
 </details>
 <div class="cell-output cell-output-stderr">
-<pre><code>/var/folders/fw/8ddzm_wj5yzghspf03y4sfy00000gn/T/ipykernel_5238/3272219458.py:41: UserWarning: No artists with labels found to put in legend.  Note that artists whose label start with an underscore are ignored when legend() is called with no argument.
+<pre><code>/var/folders/fw/8ddzm_wj5yzghspf03y4sfy00000gn/T/ipykernel_32010/3272219458.py:41: UserWarning: No artists with labels found to put in legend.  Note that artists whose label start with an underscore are ignored when legend() is called with no argument.
   axes[1, 0].legend()</code></pre>
 </div>
 <div class="cell-output cell-output-stdout">
@@ -3422,7 +3439,7 @@ Restored from step 0</code></pre>
 <span id="cb60-49"><a href="#cb60-49" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(<span class="ss">f"Action: </span><span class="sc">{</span>action_step<span class="sc">.</span>action<span class="sc">.</span>numpy()<span class="sc">}</span><span class="ss">"</span>)</span></code><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></pre></div>
 </details>
 <div class="cell-output cell-output-stdout">
-<pre><code>Action: [[0.12350944]]</code></pre>
+<pre><code>Action: [[0.0988827]]</code></pre>
 </div>
 </div>
 <hr>
@@ -3748,7 +3765,7 @@ Key Takeaways
     }
       var localhostRegex = new RegExp(/^(?:http|https):\/\/localhost\:?[0-9]*\//);
       var mailtoRegex = new RegExp(/^mailto:/);
-        var filterRegex = new RegExp("https:\/\/example\.com\/tf-agents-book");
+        var filterRegex = new RegExp("https:\/\/pmaxit\.github\.io\/hands-on-rl-tf-agents\/");
       var isInternal = (href) => {
           return filterRegex.test(href) || localhostRegex.test(href) || mailtoRegex.test(href);
       }
@@ -6733,4 +6750,4 @@ Key Takeaways
 
 
 
-</body></html>
+<footer class="footer"><div class="nav-footer"><div class="nav-footer-center"><div class="toc-actions d-sm-block d-md-none"><ul><li><a href="https://github.com/pmaxit/hands-on-rl-tf-agents/blob/main/chapter_10_sac.qmd" class="toc-action"><i class="bi bi-github"></i>View source</a></li><li><a href="https://github.com/pmaxit/hands-on-rl-tf-agents/issues/new" class="toc-action"><i class="bi empty"></i>Report an issue</a></li></ul></div></div></div></footer></body></html>

@@ -286,6 +286,23 @@ pre > code.sourceCode > span > a:first-child::before { text-decoration: underlin
 </li>
       </ul>
   </li>
+        <li class="sidebar-item sidebar-item-section">
+      <div class="sidebar-item-container"> 
+            <a class="sidebar-item-text sidebar-link text-start" data-bs-toggle="collapse" data-bs-target="#quarto-sidebar-section-6" role="navigation" aria-expanded="true">
+ <span class="menu-text">Case Studies</span></a>
+          <a class="sidebar-item-toggle text-start" data-bs-toggle="collapse" data-bs-target="#quarto-sidebar-section-6" role="navigation" aria-expanded="true" aria-label="Toggle section">
+            <i class="bi bi-chevron-right ms-2"></i>
+          </a> 
+      </div>
+      <ul id="quarto-sidebar-section-6" class="collapse list-unstyled sidebar-section depth1 show">  
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="./chapter_13_tic_tac_toe_model_free.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">15</span>&nbsp; <span class="chapter-title">Chapter 13: Model-Free RL on Tic-Tac-Toe</span></span></a>
+  </div>
+</li>
+      </ul>
+  </li>
     </ul>
     </div>
 </nav>
@@ -684,13 +701,13 @@ Common Pitfall: axis=-1
 <div class="cell-output cell-output-stdout">
 <pre><code>Weights shape: (3, 2)
 Weights:
-[[-0.8885419   0.35456252]
- [-0.7440157   0.05277152]
- [ 1.2978752   0.4786655 ]]
+[[-0.7936269  -1.1678522 ]
+ [ 0.70395476 -1.0590771 ]
+ [-1.3214184  -0.45692587]]
 After doubling:
-[[-1.7770838   0.70912504]
- [-1.4880314   0.10554303]
- [ 2.5957503   0.957331  ]]</code></pre>
+[[-1.5872538  -2.3357043 ]
+ [ 1.4079095  -2.1181543 ]
+ [-2.6428368  -0.91385174]]</code></pre>
 </div>
 </div>
 <pre><code>Weights shape: (3, 2)
@@ -877,7 +894,7 @@ Common Pitfall: Tapes Are Consumed
 <div class="cell-output cell-output-stdout">
 <pre><code>Observation shape: (1, 4)
 Output shape: (1, 2)
-Output values: [[-0.14278495  0.2578838 ]]</code></pre>
+Output values: [[0.04062401 0.6639477 ]]</code></pre>
 </div>
 </div>
 <pre><code>Observation shape: (1, 4)
@@ -985,7 +1002,7 @@ Learned bias:   1.012 (true: 1.0)</code></pre>
 <div class="cell-output cell-output-display">
 <div>
 <figure class="figure">
-<p><img src="chapter_01_tensorflow_basics_files/figure-html/code-training-curve-output-1.png" id="code-training-curve" width="758" height="278" class="figure-img"></p>
+<p><img src="chapter_01_tensorflow_basics_files/figure-html/code-training-curve-output-1.png" id="code-training-curve" width="767" height="278" class="figure-img"></p>
 </figure>
 </div>
 </div>
@@ -1102,7 +1119,7 @@ Common Pitfall: Python Side Effects
 </details>
 <div class="cell-output cell-output-stdout">
 <pre><code>Action probabilities: [0.1 0.2 0.7]
-Sample action: 2
+Sample action: 0
 Most likely action (mode): 2
 Entropy (uncertainty): 0.802</code></pre>
 </div>
@@ -1129,8 +1146,8 @@ Entropy (uncertainty): 0.802</code></pre>
 </details>
 <div class="cell-output cell-output-stdout">
 <pre><code>Normal distribution: μ=0, σ=1
-Sample mean: -0.042
-Sample std:  0.987</code></pre>
+Sample mean: 0.058
+Sample std:  1.010</code></pre>
 </div>
 </div>
 <pre><code>Normal distribution: μ=0, σ=1
