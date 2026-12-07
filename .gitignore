@@ -18,3 +18,5 @@ _book/
 *.ckpt*
 checkpoint/
 tmp/
+
+/.quarto/

@@ -733,6 +733,19 @@ Expect DQN to learn more slowly and a bit more noisily than the tables. That is 
 Vanilla `DqnAgent` ε-greedy can pick occupied cells. Our environment turns that into an instant loss, so the network learns to avoid them. Production game agents usually **mask** illegal logits instead. Masking is cleaner; penalties are simpler to teach.
 :::
 
+::: {.callout-warning}
+## Common Ways This DQN Loss Explodes
+
+If you adapt this loop from scratch, watch for these bugs — they turn TD loss into billions instead of a small float:
+
+1. **Reward scale** — `±10` with squared TD error makes targets huge. Keep rewards in roughly `[-1, 1]`.
+2. **Observation spec mismatch** — the board uses `-1/0/1`; the spec must say so (`float32`, bounds `[-1, 1]`), not `[0, 2]`.
+3. **Frozen replay** — filling the buffer once and training for thousands of steps without `collect_driver.run()` overfits stale transitions. Collect every iteration.
+4. **Missing target / γ** — set `target_update_period` (e.g. 50) and an explicit `gamma` (e.g. 0.95).
+
+Also remember: **greedy ≠ optimal**. Win rate vs random O can look great while the policy still fails to block immediate threats — random O often does not punish the miss. Self-play draw rate is the stricter scoreboard.
+:::
+
 ---
 
 ## 13.8 Two Separate Q-Networks (Self-Play DQN) {#sec-ttt-dual-dqn}
@@ -1027,6 +1040,8 @@ Is safety under exploration critical?
 
 ## 13.10 Play a Game Against the Learned Table {#sec-ttt-demo}
 
+Watch a **greedy SARSA** agent (X) against random O. Compare with the Q-learning table (`table_ql`) — both beat random often, but neither is guaranteed to block every threat after a short run.
+
 ```{python}
 #| label: code-ttt-demo-game
 #| eval: true
@@ -1040,11 +1055,11 @@ def render(board):
 rng = np.random.RandomState(7)
 env = TicTacToeEnv(seed=99)
 time_step = env.reset()
-print('Greedy Q-learning agent (X) vs random (O)\n')
+print('Greedy SARSA agent (X) vs random (O)\n')
 print(render(time_step.observation))
 step = 0
 while not time_step.is_last():
-    a = table_ql.select_action(time_step.observation, rng, greedy=True)
+    a = table_sarsa.select_action(time_step.observation, rng, greedy=True)
     time_step = env.step(np.int32(a))
     step += 1
     print(f'\nAfter move {step} (action {a}), reward={float(time_step.reward)}')
@@ -1062,6 +1077,7 @@ while not time_step.is_last():
 3. **SARSA** / **Q-learning** vs random O teach the TD updates; **simultaneous self-play** lets both sides try to win and raises the skill ceiling.
 4. **One DQN vs random O** is the stationary TF-Agents path; **two Q-networks in self-play** is the neural version of simultaneous learning.
 5. Choosing an algorithm means picking **on/off-policy**, **tabular/deep**, **value/policy**, and **fixed vs co-learning opponents** deliberately.
+6. DQN is brittle to **reward scale**, **stale replay**, and **missing target updates** — and beating random O does not mean the policy blocks threats.
 
 ### What Is Next
 
