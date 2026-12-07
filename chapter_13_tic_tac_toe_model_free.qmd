@@ -246,50 +246,43 @@ Chapter 11 asked you to design a two-player game as a custom environment. This c
 
 ## 13.4 Tabular Machinery {#sec-ttt-tabular-helpers}
 
-Both SARSA and Q-learning share a sparse Q-table and ε-greedy selection over **legal** moves only. That is the one place tabular agents get an unfair advantage over vanilla DQN: they never even propose illegal actions.
+TF-Agents has no tabular SARSA / Q-learning agent. For Tic-Tac-Toe that is fine: there are only $3^9 = 19{,}683$ boards, so a **dense NumPy array** `Q[state, action]` is enough. Index states with `np.ravel_multi_index`, pick actions with `np.argmax` / `rng.choice`, and mask illegal cells with `-np.inf` — no custom table class.
 
 ```{python}
 #| label: code-ttt-qtable
 #| eval: true
-def board_key(obs):
-    return tuple(int(x) for x in np.asarray(obs).reshape(-1))
+N_STATES, N_ACTIONS = 3**9, 9
 
 
-class QTable:
-    def __init__(self, n_actions=9, alpha=0.25, gamma=0.95, epsilon=0.2):
-        self.n_actions = n_actions
-        self.alpha = alpha
-        self.gamma = gamma
-        self.epsilon = epsilon
-        self.q = {}
+def state_id(board):
+    """Map board (-1, 0, 1) → index in [0, 3^9)."""
+    digits = np.asarray(board, dtype=np.int64).reshape(9) + 1  # → 0,1,2
+    return int(np.ravel_multi_index(digits, (3,) * 9))
 
-    def _row(self, key):
-        if key not in self.q:
-            self.q[key] = np.zeros(self.n_actions, dtype=np.float64)
-        return self.q[key]
 
-    def select_action(self, obs, rng, greedy=False):
-        key = board_key(obs)
-        legal = legal_actions(np.asarray(obs).reshape(-1))
-        if not legal:
-            return 0
-        if (not greedy) and rng.rand() < self.epsilon:
-            return int(legal[rng.randint(len(legal))])
-        row = self._row(key)
-        return int(max(legal, key=lambda a: row[a]))
+def epsilon_greedy(Q, sid, board, rng, epsilon=0.2, greedy=False):
+    board = np.asarray(board).reshape(9)
+    legal = np.flatnonzero(board == 0)
+    if legal.size == 0:
+        return 0
+    if (not greedy) and rng.random() < epsilon:
+        return int(rng.choice(legal))
+    q = np.where(board == 0, Q[sid], -np.inf)
+    return int(np.argmax(q))
 
-    def update(self, s, a, r, s_next, a_next, done, mode='q'):
-        row = self._row(board_key(s))
-        if done:
-            target = r
-        elif mode == 'sarsa':
-            target = r + self.gamma * self._row(board_key(s_next))[a_next]
-        else:
-            legal = legal_actions(np.asarray(s_next).reshape(-1))
-            next_row = self._row(board_key(s_next))
-            max_next = max((next_row[i] for i in legal), default=0.0)
-            target = r + self.gamma * max_next
-        row[a] += self.alpha * (target - row[a])
+
+def q_update(Q, s, a, r, s2, done, gamma=0.95, alpha=0.25,
+             board_next=None, a_next=None, mode='q'):
+    if done:
+        target = r
+    elif mode == 'sarsa':
+        target = r + gamma * Q[s2, a_next]
+    else:
+        board = np.asarray(board_next).reshape(9)
+        q_next = np.where(board == 0, Q[s2], -np.inf)
+        m = np.max(q_next)
+        target = r + gamma * (0.0 if not np.isfinite(m) else float(m))
+    Q[s, a] += alpha * (target - Q[s, a])
 ```
 
 ### The Two Updates
@@ -309,50 +302,54 @@ $$
 ```{python}
 #| label: code-ttt-train-eval
 #| eval: true
-def evaluate_table(table, n_games=200, seed=123):
-    rng = np.random.RandomState(seed)
+def evaluate_Q(Q, n_games=200, seed=123):
+    rng = np.random.default_rng(seed)
     env = TicTacToeEnv(seed=seed + 7)
     wins = draws = 0
     for _ in range(n_games):
         time_step = env.reset()
         while not time_step.is_last():
-            a = table.select_action(time_step.observation, rng, greedy=True)
+            sid = state_id(time_step.observation)
+            a = epsilon_greedy(Q, sid, time_step.observation, rng, greedy=True)
             time_step = env.step(np.int32(a))
         r = float(time_step.reward)
-        if r > 0:
-            wins += 1
-        elif r == 0:
-            draws += 1
+        wins += r > 0
+        draws += r == 0
     return wins / n_games, draws / n_games
 
 
-def run_tabular(mode, n_episodes=8000, seed=42, eval_every=500, eval_games=200):
-    rng = np.random.RandomState(seed)
+def train_td(mode='sarsa', n_episodes=8000, alpha=0.25, gamma=0.95,
+             epsilon=0.2, seed=42, eval_every=500, eval_games=200):
+    assert mode in ('sarsa', 'q')
+    rng = np.random.default_rng(seed)
     env = TicTacToeEnv(seed=seed + 1)
-    table = QTable()
+    Q = np.zeros((N_STATES, N_ACTIONS), dtype=np.float64)
     curve = []
     for ep in range(1, n_episodes + 1):
         time_step = env.reset()
-        s = time_step.observation
-        a = table.select_action(s, rng)
+        s = state_id(time_step.observation)
+        a = epsilon_greedy(Q, s, time_step.observation, rng, epsilon)
         while not time_step.is_last():
             time_step = env.step(np.int32(a))
             r = float(time_step.reward)
-            s_next = time_step.observation
             done = time_step.is_last()
-            if mode == 'sarsa':
-                a_next = 0 if done else table.select_action(s_next, rng)
-                table.update(s, a, r, s_next, a_next, done, mode='sarsa')
-                a = a_next
+            s2 = state_id(time_step.observation)
+            if done:
+                q_update(Q, s, a, r, s2, True, gamma, alpha)
+                a2 = 0
+            elif mode == 'sarsa':
+                a2 = epsilon_greedy(Q, s2, time_step.observation, rng, epsilon)
+                q_update(Q, s, a, r, s2, False, gamma, alpha,
+                         a_next=a2, mode='sarsa')
             else:
-                table.update(s, a, r, s_next, None, done, mode='q')
-                if not done:
-                    a = table.select_action(s_next, rng)
-            s = s_next
+                q_update(Q, s, a, r, s2, False, gamma, alpha,
+                         board_next=time_step.observation, mode='q')
+                a2 = epsilon_greedy(Q, s2, time_step.observation, rng, epsilon)
+            s, a = s2, a2
         if ep % eval_every == 0 or ep == n_episodes:
-            wr, dr = evaluate_table(table, n_games=eval_games, seed=10_000 + ep)
+            wr, dr = evaluate_Q(Q, n_games=eval_games, seed=10_000 + ep)
             curve.append((ep, wr, dr))
-    return table, curve
+    return Q, curve
 ```
 
 ---
@@ -362,12 +359,13 @@ def run_tabular(mode, n_episodes=8000, seed=42, eval_every=500, eval_games=200):
 ```{python}
 #| label: code-ttt-run-tabular
 #| eval: true
-table_sarsa, curve_sarsa = run_tabular('sarsa')
-table_ql, curve_ql = run_tabular('q')
+Q_sarsa, curve_sarsa = train_td('sarsa')
+Q_ql, curve_ql = train_td('q')
 
-print(f"SARSA      states={len(table_sarsa.q):4d}  "
+visited = lambda Q: int(np.count_nonzero(np.any(Q != 0, axis=1)))
+print(f"SARSA      visited≈{visited(Q_sarsa):4d}  "
       f"win={curve_sarsa[-1][1]:.1%}  draw={curve_sarsa[-1][2]:.1%}")
-print(f"Q-learning states={len(table_ql.q):4d}  "
+print(f"Q-learning visited≈{visited(Q_ql):4d}  "
       f"win={curve_ql[-1][1]:.1%}  draw={curve_ql[-1][2]:.1%}")
 ```
 
@@ -428,13 +426,13 @@ def perspective(board, mark):
 
 def play_greedy(qx, qo, seed=0):
     """Return +1 (X win), -1 (O win), or 0 (draw) under greedy play."""
-    rng = np.random.RandomState(seed)
+    rng = np.random.default_rng(seed)
     board = np.zeros(9, dtype=np.float32)
     mark = 1.0
     while True:
-        table = qx if mark > 0 else qo
+        Q = qx if mark > 0 else qo
         obs = perspective(board, mark)
-        a = table.select_action(obs, rng, greedy=True)
+        a = epsilon_greedy(Q, state_id(obs), obs, rng, greedy=True)
         if board[a] != 0:
             return -mark  # illegal → loss for current player
         board[a] = mark
@@ -462,55 +460,57 @@ def evaluate_self_play(qx, qo, n_games=200, seed=0):
 
 
 def run_self_play(n_episodes=8000, seed=42, eval_every=500, eval_games=200):
-    """Two Q-tables learn simultaneously with Q-learning updates."""
-    rng = np.random.RandomState(seed)
-    qx, qo = QTable(), QTable()
+    """Two dense Q-tables learn simultaneously with Q-learning updates."""
+    rng = np.random.default_rng(seed)
+    qx = np.zeros((N_STATES, N_ACTIONS), dtype=np.float64)
+    qo = np.zeros((N_STATES, N_ACTIONS), dtype=np.float64)
     curve = []  # (ep, win_vs_random, draw_vs_each_other)
 
     for ep in range(1, n_episodes + 1):
         board = np.zeros(9, dtype=np.float32)
         mark = 1.0
-        last = {1.0: None, -1.0: None}  # mark -> (s, a)
+        last = {1.0: None, -1.0: None}  # mark -> (sid, a)
 
         while True:
-            table = qx if mark > 0 else qo
-            s = perspective(board, mark)
-            a = table.select_action(s, rng)
+            Q = qx if mark > 0 else qo
+            obs = perspective(board, mark)
+            sid = state_id(obs)
+            a = epsilon_greedy(Q, sid, obs, rng)
 
             # Illegal move: punish current player and stop
             if board[a] != 0:
-                table.update(s, a, -1.0, s, None, True, mode='q')
+                q_update(Q, sid, a, -1.0, sid, True)
                 break
 
             # If this player moved before, opponent just failed to end
             # the game — complete that earlier transition (reward 0).
             if last[mark] is not None:
                 s_prev, a_prev = last[mark]
-                table.update(s_prev, a_prev, 0.0, s, None, False, mode='q')
+                q_update(Q, s_prev, a_prev, 0.0, sid, False, board_next=obs)
 
             board[a] = mark
             w = winner(board)
             opp = -mark
-            opp_table = qo if mark > 0 else qx
+            Q_opp = qo if mark > 0 else qx
 
             if w == mark:
-                table.update(s, a, 1.0, s, None, True, mode='q')
+                q_update(Q, sid, a, 1.0, sid, True)
                 if last[opp] is not None:
                     so, ao = last[opp]
-                    opp_table.update(so, ao, -1.0, so, None, True, mode='q')
+                    q_update(Q_opp, so, ao, -1.0, so, True)
                 break
             if not legal_actions(board):
-                table.update(s, a, 0.0, s, None, True, mode='q')
+                q_update(Q, sid, a, 0.0, sid, True)
                 if last[opp] is not None:
                     so, ao = last[opp]
-                    opp_table.update(so, ao, 0.0, so, None, True, mode='q')
+                    q_update(Q_opp, so, ao, 0.0, so, True)
                 break
 
-            last[mark] = (s, a)
+            last[mark] = (sid, a)
             mark = opp
 
         if ep % eval_every == 0 or ep == n_episodes:
-            wr, dr = evaluate_table(qx, n_games=eval_games, seed=20_000 + ep)
+            wr, _ = evaluate_Q(qx, n_games=eval_games, seed=20_000 + ep)
             _, draw_sp, _ = evaluate_self_play(
                 qx, qo, n_games=eval_games, seed=30_000 + ep)
             curve.append((ep, wr, draw_sp))
@@ -519,7 +519,8 @@ def run_self_play(n_episodes=8000, seed=42, eval_every=500, eval_games=200):
 
 
 qx_sp, qo_sp, curve_sp = run_self_play()
-print(f"Self-play Q_X states={len(qx_sp.q)}  Q_O states={len(qo_sp.q)}")
+visited = lambda Q: int(np.count_nonzero(np.any(Q != 0, axis=1)))
+print(f"Self-play visited Q_X≈{visited(qx_sp)}  Q_O≈{visited(qo_sp)}")
 print(f"Q_X win vs random:     {curve_sp[-1][1]:.1%}")
 print(f"Greedy X vs O draws:   {curve_sp[-1][2]:.1%}")
 x_w, d_sp, o_w = evaluate_self_play(qx_sp, qo_sp, n_games=400, seed=1)
@@ -1040,7 +1041,7 @@ Is safety under exploration critical?
 
 ## 13.10 Play a Game Against the Learned Table {#sec-ttt-demo}
 
-Watch a **greedy SARSA** agent (X) against random O. Compare with the Q-learning table (`table_ql`) — both beat random often, but neither is guaranteed to block every threat after a short run.
+Watch a **greedy SARSA** agent (X) against random O. Swap in `Q_ql` to compare — both beat random often, but neither is guaranteed to block every threat after a short run.
 
 ```{python}
 #| label: code-ttt-demo-game
@@ -1052,14 +1053,16 @@ def render(board):
         rows.append(' '.join(symbols[int(board[3 * r + c])] for c in range(3)))
     return '\n'.join(rows)
 
-rng = np.random.RandomState(7)
+rng = np.random.default_rng(7)
 env = TicTacToeEnv(seed=99)
 time_step = env.reset()
 print('Greedy SARSA agent (X) vs random (O)\n')
 print(render(time_step.observation))
 step = 0
 while not time_step.is_last():
-    a = table_sarsa.select_action(time_step.observation, rng, greedy=True)
+    a = epsilon_greedy(
+        Q_sarsa, state_id(time_step.observation), time_step.observation,
+        rng, greedy=True)
     time_step = env.step(np.int32(a))
     step += 1
     print(f'\nAfter move {step} (action {a}), reward={float(time_step.reward)}')
