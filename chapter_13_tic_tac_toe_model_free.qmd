@@ -246,15 +246,23 @@ Chapter 11 asked you to design a two-player game as a custom environment. This c
 
 ## 13.4 Tabular Machinery {#sec-ttt-tabular-helpers}
 
-TF-Agents has no tabular TD agent. Encapsulate a dense NumPy Q-table behind a small `TabularAgent` with the usual API: `select_action` / `update`. Illegal moves are masked with `-np.inf`.
+TF-Agents has no tabular TD agent. Encapsulate a dense NumPy Q-table in one class with a small API:
+
+```python
+agent = TabularAgent("sarsa")   # or "q"
+curve = agent.train()           # learn vs random O
+a = agent.select_action(board, greedy=True)
+```
+
+Illegal moves are masked with `-np.inf` inside `select_action`.
 
 ```{python}
 #| label: code-ttt-qtable
 #| eval: true
 class TabularAgent:
-    """SARSA or Q-learning over Q[state, action]."""
+    """Tabular SARSA / Q-learning. Public API: select_action, update, train, evaluate."""
 
-    def __init__(self, mode='sarsa', alpha=0.25, gamma=0.95, epsilon=0.2, seed=None):
+    def __init__(self, mode='sarsa', alpha=0.25, gamma=0.95, epsilon=0.2, seed=0):
         assert mode in ('sarsa', 'q')
         self.mode, self.alpha, self.gamma, self.epsilon = mode, alpha, gamma, epsilon
         self.rng = np.random.default_rng(seed)
@@ -274,16 +282,44 @@ class TabularAgent:
         q = np.where(board == 0, self.Q[self._sid(board)], -np.inf)
         return int(np.argmax(q))
 
-    def update(self, s, a, r, s_next, done, a_next=0):
-        i, j = self._sid(s), self._sid(s_next)
+    def update(self, s, a, r, s2, done, a2=0):
+        i, j = self._sid(s), self._sid(s2)
         if done:
             target = r
         elif self.mode == 'sarsa':
-            target = r + self.gamma * self.Q[j, a_next]
+            target = r + self.gamma * self.Q[j, a2]
         else:
-            q = np.where(np.asarray(s_next).reshape(9) == 0, self.Q[j], -np.inf)
+            q = np.where(np.asarray(s2).reshape(9) == 0, self.Q[j], -np.inf)
             target = r + self.gamma * np.max(q)
         self.Q[i, a] += self.alpha * (target - self.Q[i, a])
+
+    def evaluate(self, n_games=200, seed=0):
+        env = TicTacToeEnv(seed=seed)
+        wins = draws = 0
+        for _ in range(n_games):
+            ts = env.reset()
+            while not ts.is_last():
+                ts = env.step(np.int32(self.select_action(ts.observation, greedy=True)))
+            wins += float(ts.reward) > 0
+            draws += float(ts.reward) == 0
+        return wins / n_games, draws / n_games
+
+    def train(self, n_episodes=8000, env_seed=1, eval_every=500):
+        env, curve = TicTacToeEnv(seed=env_seed), []
+        for ep in range(1, n_episodes + 1):
+            ts = env.reset()
+            a = self.select_action(ts.observation)
+            while not ts.is_last():
+                s = ts.observation
+                ts = env.step(np.int32(a))
+                a2 = 0 if ts.is_last() else self.select_action(ts.observation)
+                self.update(s, a, float(ts.reward), ts.observation, ts.is_last(), a2)
+                a = a2
+            if ep % eval_every == 0 or ep == n_episodes:
+                wr, dr = self.evaluate(seed=10_000 + ep)
+                curve.append((ep, wr, dr))
+                print(f'{self.mode:5s} ep {ep:5d}  win={wr:.1%}  draw={dr:.1%}')
+        return curve
 ```
 
 ### The Two Updates
@@ -300,48 +336,17 @@ $$
 Q(s,a) \leftarrow Q(s,a) + \alpha\bigl[r + \gamma \max_{a'\in\mathcal{A}(s')} Q(s',a') - Q(s,a)\bigr]
 $$
 
-```{python}
-#| label: code-ttt-train-eval
-#| eval: true
-def evaluate(agent, n_games=200, seed=0):
-    env = TicTacToeEnv(seed=seed)
-    wins = draws = 0
-    for _ in range(n_games):
-        time_step = env.reset()
-        while not time_step.is_last():
-            a = agent.select_action(time_step.observation, greedy=True)
-            time_step = env.step(np.int32(a))
-        wins += float(time_step.reward) > 0
-        draws += float(time_step.reward) == 0
-    return wins / n_games, draws / n_games
-
-
-def run_tabular(mode, n_episodes=8000, seed=42, eval_every=500):
-    agent, env = TabularAgent(mode, seed=seed), TicTacToeEnv(seed=seed + 1)
-    curve = []
-    for ep in range(1, n_episodes + 1):
-        time_step = env.reset()
-        a = agent.select_action(time_step.observation)
-        while not time_step.is_last():
-            s = time_step.observation
-            time_step = env.step(np.int32(a))
-            a2 = 0 if time_step.is_last() else agent.select_action(time_step.observation)
-            agent.update(s, a, float(time_step.reward), time_step.observation,
-                         time_step.is_last(), a2)
-            a = a2
-        if ep % eval_every == 0 or ep == n_episodes:
-            wr, dr = evaluate(agent, seed=10_000 + ep)
-            curve.append((ep, wr, dr))
-    return agent, curve
-```
+---
 
 ## 13.5 Train SARSA and Q-Learning {#sec-ttt-tabular-train}
 
 ```{python}
 #| label: code-ttt-run-tabular
 #| eval: true
-agent_sarsa, curve_sarsa = run_tabular('sarsa')
-agent_ql, curve_ql = run_tabular('q')
+agent_sarsa = TabularAgent('sarsa', seed=42)
+agent_ql = TabularAgent('q', seed=42)
+curve_sarsa = agent_sarsa.train()
+curve_ql = agent_ql.train()
 
 print(f"SARSA      win={curve_sarsa[-1][1]:.1%}  draw={curve_sarsa[-1][2]:.1%}")
 print(f"Q-learning win={curve_ql[-1][1]:.1%}  draw={curve_ql[-1][2]:.1%}")
@@ -471,7 +476,7 @@ def run_self_play(n_episodes=8000, seed=42, eval_every=500, eval_games=200):
             last[mark] = (s, a)
             mark = opp
         if ep % eval_every == 0 or ep == n_episodes:
-            wr, _ = evaluate(qx, n_games=eval_games, seed=20_000 + ep)
+            wr, _ = qx.evaluate(n_games=eval_games, seed=20_000 + ep)
             _, draw_sp, _ = evaluate_self_play(qx, qo, n_games=eval_games, seed=30_000 + ep)
             curve.append((ep, wr, draw_sp))
     return qx, qo, curve
